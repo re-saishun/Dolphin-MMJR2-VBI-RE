@@ -40,11 +40,20 @@ jobs:
             "cmake;3.22.1" \
             "ndk;26.1.10909125"
 
-      - name: Build APK
+      - name: Create placeholder keystore properties
+        working-directory: Source/Android
+        run: |
+          cat > keystore.properties <<'EOF'
+          storeFile=debug.keystore
+          storePassword=not-used-for-debug
+          keyAlias=not-used-for-debug
+          keyPassword=not-used-for-debug
+          EOF
+
+      - name: Build debug APK
         working-directory: Source/Android
         run: |
           chmod +x ./gradlew
-          touch keystore.properties
           ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK artifact
