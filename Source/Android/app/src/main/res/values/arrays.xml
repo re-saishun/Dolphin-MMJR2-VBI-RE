@@ -261,6 +261,7 @@
 
     <!-- Internal Resolution Preference -->
     <string-array name="internalResolutionEntries" translatable="false">
+        <item>Auto (integral)</item>
         <item>1x Native (640x528)</item>
         <item>1.5x Native (960x792)</item>
         <item>2x Native (1280x1056) for 720p</item>
@@ -272,6 +273,7 @@
         <item>6x Native (3840x3168) for 4K</item>
     </string-array>
     <integer-array name="internalResolutionValues" translatable="false">
+        <item>0</item>
         <item>100</item>
         <item>150</item>
         <item>200</item>
@@ -512,7 +514,12 @@
         <item>Disabled</item>
         <item>Skip EFB Access from CPU</item>
         <item>Store EFB Copies to Texture Only</item>
-        <item>Fast Forward</item>
+        <item>@string/emulation_hotkey_fast_forward</item>
+        <item>@string/emulation_hotkey_pause</item>
+        <item>@string/emulation_hotkey_menu</item>
+        <item>@string/emulation_hotkey_exit</item>
+        <item>@string/emulation_hotkey_increase_internal_resolution</item>
+        <item>@string/emulation_hotkey_decrease_internal_resolution</item>
     </string-array>
 
     <string-array name="motionControlsEntries">

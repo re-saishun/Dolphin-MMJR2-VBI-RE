@@ -31,6 +31,7 @@ import org.dolphinemu.dolphinemu.NativeLibrary.ButtonState;
 import org.dolphinemu.dolphinemu.NativeLibrary.ButtonType;
 import org.dolphinemu.dolphinemu.NativeLibrary.Hotkey;
 import org.dolphinemu.dolphinemu.R;
+import org.dolphinemu.dolphinemu.activities.EmulationActivity;
 import org.dolphinemu.dolphinemu.features.settings.model.BooleanSetting;
 import org.dolphinemu.dolphinemu.features.settings.model.IntSetting;
 import org.dolphinemu.dolphinemu.features.settings.model.Settings;
@@ -356,8 +357,9 @@ public final class InputOverlay extends SurfaceView implements OnTouchListener
           if (hotkey.getTrackId() == event.getPointerId(event.getActionIndex()))
           {
             hotkey.setPressedState(false);
-            hotkey.setEnabledState(
-              NativeLibrary.onHotkeyEvent(hotkey.getHotkeyId(), true));
+            EmulationActivity activity = NativeLibrary.getEmulationActivity();
+            if (activity != null)
+              hotkey.setEnabledState(activity.handleHotkey(hotkey.getHotkeyId(), true));
             hotkey.setTrackId(-1);
             buttonPressed = true;
           }

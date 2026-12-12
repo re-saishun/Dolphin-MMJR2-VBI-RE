@@ -11,7 +11,9 @@
 #include "Common/CommonFuncs.h"
 #include "Common/DynamicLibrary.h"
 #include "Common/FileUtil.h"
+#include "Common/MsgHandler.h"
 #include "Common/StringUtil.h"
+#include "Core/Host.h"
 
 #define VULKAN_MODULE_ENTRY_POINT(name, required) PFN_##name name;
 #define VULKAN_INSTANCE_ENTRY_POINT(name, required) PFN_##name name;
@@ -210,6 +212,15 @@ void LogVulkanResult(Common::Log::LogLevel level, const char* func_name, VkResul
 {
   GENERIC_LOG_FMT(Common::Log::LogType::VIDEO, level, "({}) {} ({}: {})", func_name, msg,
                   static_cast<int>(res), VkResultToString(res));
+}
+
+void HandleDeviceLost(const char* operation)
+{
+  ERROR_LOG_FMT(VIDEO, "Vulkan device lost during {}", operation);
+  Host_Message(HostMessageID::WMUserStop);
+  PanicAlertFmt("Vulkan lost the graphics device during {}. Emulation will stop. Try the OpenGL "
+                "backend or lower the internal resolution before restarting.",
+                operation);
 }
 
 }  // namespace Vulkan

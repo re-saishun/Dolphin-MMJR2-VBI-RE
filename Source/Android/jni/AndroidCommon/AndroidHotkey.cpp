@@ -3,13 +3,58 @@
 // Refer to the license.txt file included.
 
 #include "AndroidHotkey.h"
+
+#include <algorithm>
+#include <array>
+#include <iterator>
+
+#include "Common/StringUtil.h"
 #include <Core/Config/MainSettings.h>
 #include "Core/Config/GraphicsSettings.h"
 #include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/VideoConfig.h"
 
 namespace AndroidHotkey
 {
 #define SHOW_MESSAGE(x) if (showMessage) { OSD::AddMessage(x); }
+
+namespace
+{
+constexpr std::array<int, 10> INTERNAL_RESOLUTIONS = {
+    EFB_SCALE_AUTO_INTEGRAL, 100, 150, 200, 250, 300, 350, 400, 500, 600};
+
+void ChangeInternalResolution(int direction, bool showMessage)
+{
+    const int current_scale = Config::Get(Config::GFX_EFB_SCALE);
+    int new_scale = current_scale;
+
+    if (direction > 0)
+    {
+        const auto next = std::upper_bound(INTERNAL_RESOLUTIONS.begin(),
+                                           INTERNAL_RESOLUTIONS.end(), current_scale);
+        if (next != INTERNAL_RESOLUTIONS.end())
+            new_scale = *next;
+    }
+    else
+    {
+        const auto previous = std::lower_bound(INTERNAL_RESOLUTIONS.begin(),
+                                               INTERNAL_RESOLUTIONS.end(), current_scale);
+        if (previous != INTERNAL_RESOLUTIONS.begin())
+            new_scale = *std::prev(previous);
+    }
+
+    if (new_scale == current_scale)
+        return;
+
+    Config::SetCurrent(Config::GFX_EFB_SCALE, new_scale);
+
+    if (new_scale == EFB_SCALE_AUTO_INTEGRAL)
+        SHOW_MESSAGE("Internal Resolution: Auto (integral)")
+    else
+        SHOW_MESSAGE(StringFromFormat("Internal Resolution: %gx", new_scale / 100.0))
+}
+}  // namespace
+
 bool onHotkeyEvent(int id, bool showMessage)
 {
     bool newValue;
@@ -36,6 +81,12 @@ bool onHotkeyEvent(int id, bool showMessage)
                 newValue = (newSpeed == 2.0f);
                 break;
             }
+        case Hotkey::HK_INCREASE_INTERNAL_RESOLUTION:
+            ChangeInternalResolution(1, showMessage);
+            return false;
+        case Hotkey::HK_DECREASE_INTERNAL_RESOLUTION:
+            ChangeInternalResolution(-1, showMessage);
+            return false;
         default:
             return false;
     }

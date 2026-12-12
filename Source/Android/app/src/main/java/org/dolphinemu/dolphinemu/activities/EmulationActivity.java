@@ -70,6 +70,37 @@ public final class EmulationActivity extends AppCompatActivity
 {
   private static final String BACKSTACK_NAME_MENU = "menu";
   private static final String BACKSTACK_NAME_SUBMENU = "submenu";
+
+  private static final class ControllerHotkey
+  {
+    final int hotkeyId;
+    final String preferenceKey;
+    final int labelResource;
+
+    ControllerHotkey(int hotkeyId, String preferenceKey, int labelResource)
+    {
+      this.hotkeyId = hotkeyId;
+      this.preferenceKey = preferenceKey;
+      this.labelResource = labelResource;
+    }
+  }
+
+  private static final ControllerHotkey[] CONTROLLER_HOTKEYS = {
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_PAUSE_EMULATION, "controller_hotkey_pause",
+              R.string.emulation_hotkey_pause),
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_OPEN_MENU, "controller_hotkey_menu",
+              R.string.emulation_hotkey_menu),
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_TOGGLE_FAST_FORWARD,
+              "controller_hotkey_fast_forward", R.string.emulation_hotkey_fast_forward),
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_EXIT_EMULATION, "controller_hotkey_exit",
+              R.string.emulation_hotkey_exit),
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_INCREASE_INTERNAL_RESOLUTION,
+              "controller_hotkey_increase_internal_resolution",
+              R.string.emulation_hotkey_increase_internal_resolution),
+      new ControllerHotkey(NativeLibrary.Hotkey.HK_DECREASE_INTERNAL_RESOLUTION,
+              "controller_hotkey_decrease_internal_resolution",
+              R.string.emulation_hotkey_decrease_internal_resolution)
+  };
   public static final int REQUEST_CHANGE_DISC = 1;
 
   private EmulationFragment mEmulationFragment;
@@ -84,6 +115,7 @@ public final class EmulationActivity extends AppCompatActivity
   private static boolean sIgnoreLaunchRequests = false;
 
   private boolean activityRecreated;
+  private int mCapturingControllerHotkey = -1;
   private String[] mPaths;
   private boolean mRiivolution;
   private boolean mIsSystemMenu;
@@ -758,6 +790,36 @@ public final class EmulationActivity extends AppCompatActivity
     }
   }
 
+  public boolean handleHotkey(int hotkeyId, boolean showMessage)
+  {
+    switch (hotkeyId)
+    {
+      case NativeLibrary.Hotkey.HK_PAUSE_EMULATION:
+        if (sUserPausedEmulation)
+        {
+          sUserPausedEmulation = false;
+          NativeLibrary.UnPauseEmulation();
+        }
+        else
+        {
+          sUserPausedEmulation = true;
+          NativeLibrary.PauseEmulation();
+        }
+        return sUserPausedEmulation;
+
+      case NativeLibrary.Hotkey.HK_OPEN_MENU:
+        onBackPressed();
+        return false;
+
+      case NativeLibrary.Hotkey.HK_EXIT_EMULATION:
+        mEmulationFragment.stopEmulation();
+        return false;
+
+      default:
+        return NativeLibrary.onHotkeyEvent(hotkeyId, showMessage);
+    }
+  }
+
   public static boolean getHasUserPausedEmulation()
   {
     return sUserPausedEmulation;
@@ -798,6 +860,56 @@ public final class EmulationActivity extends AppCompatActivity
   @Override
   public boolean dispatchKeyEvent(KeyEvent event)
   {
+    if (mCapturingControllerHotkey >= 0)
+    {
+      if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadKeyEvent(event))
+      {
+        mCapturingControllerHotkey = -1;
+        return true;
+      }
+
+      if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+      {
+        if (!isGamepadKeyEvent(event))
+        {
+          Toast.makeText(this, R.string.emulation_controller_hotkey_gamepad_required,
+                  Toast.LENGTH_SHORT).show();
+          return true;
+        }
+
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_UNKNOWN)
+        {
+          Toast.makeText(this, R.string.emulation_controller_hotkey_gamepad_required,
+                  Toast.LENGTH_SHORT).show();
+          return true;
+        }
+
+        for (int i = 0; i < CONTROLLER_HOTKEYS.length; i++)
+        {
+          if (i != mCapturingControllerHotkey &&
+                  mPreferences.getInt(CONTROLLER_HOTKEYS[i].preferenceKey,
+                          KeyEvent.KEYCODE_UNKNOWN) == keyCode)
+          {
+            Toast.makeText(this, R.string.emulation_controller_hotkey_conflict,
+                    Toast.LENGTH_SHORT).show();
+            return true;
+          }
+        }
+
+        mPreferences.edit()
+                .putInt(CONTROLLER_HOTKEYS[mCapturingControllerHotkey].preferenceKey, keyCode)
+                .apply();
+        mCapturingControllerHotkey = -1;
+        Toast.makeText(this, R.string.emulation_controller_hotkey_saved,
+                Toast.LENGTH_SHORT).show();
+      }
+      return true;
+    }
+
+    if (dispatchControllerHotkey(event))
+      return true;
+
     if (mMenuVisible || event.getKeyCode() == KeyEvent.KEYCODE_BACK)
     {
       return super.dispatchKeyEvent(event);
@@ -818,6 +930,37 @@ public final class EmulationActivity extends AppCompatActivity
     }
     InputDevice input = event.getDevice();
     return NativeLibrary.onGamePadEvent(input.getDescriptor(), event.getKeyCode(), action);
+  }
+
+  private boolean dispatchControllerHotkey(KeyEvent event)
+  {
+    if (!isGamepadKeyEvent(event))
+      return false;
+
+    for (ControllerHotkey hotkey : CONTROLLER_HOTKEYS)
+    {
+      int keyCode = mPreferences.getInt(hotkey.preferenceKey,
+              KeyEvent.KEYCODE_UNKNOWN);
+      if (keyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode == event.getKeyCode())
+      {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+          handleHotkey(hotkey.hotkeyId, true);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private static boolean isGamepadKeyEvent(KeyEvent event)
+  {
+    InputDevice device = event.getDevice();
+    if (device == null)
+      return false;
+
+    int sources = device.getSources();
+    return (sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
   }
 
   private void toggleControls()
@@ -1016,8 +1159,48 @@ public final class EmulationActivity extends AppCompatActivity
       editor.apply();
       mEmulationFragment.refreshInputOverlay();
     });
+    builder.setNeutralButton(R.string.emulation_controller_hotkeys,
+            (dialogInterface, i) -> setControllerHotkeys());
 
     builder.show();
+  }
+
+  private void setControllerHotkeys()
+  {
+    String[] entries = new String[CONTROLLER_HOTKEYS.length + 1];
+    for (int i = 0; i < CONTROLLER_HOTKEYS.length; i++)
+    {
+      ControllerHotkey hotkey = CONTROLLER_HOTKEYS[i];
+      int keyCode = mPreferences.getInt(hotkey.preferenceKey,
+              KeyEvent.KEYCODE_UNKNOWN);
+      String binding = keyCode == KeyEvent.KEYCODE_UNKNOWN ?
+              getString(R.string.emulation_controller_hotkey_unassigned) :
+              KeyEvent.keyCodeToString(keyCode);
+      entries[i] = getString(R.string.emulation_controller_hotkey_assignment,
+              getString(hotkey.labelResource), binding);
+    }
+    entries[entries.length - 1] = getString(R.string.emulation_controller_hotkey_clear_all);
+
+    new AlertDialog.Builder(this)
+            .setTitle(R.string.emulation_controller_hotkeys)
+            .setItems(entries, (dialog, which) ->
+            {
+              if (which == CONTROLLER_HOTKEYS.length)
+              {
+                SharedPreferences.Editor editor = mPreferences.edit();
+                for (ControllerHotkey hotkey : CONTROLLER_HOTKEYS)
+                  editor.putInt(hotkey.preferenceKey, KeyEvent.KEYCODE_UNKNOWN);
+                editor.apply();
+              }
+              else
+              {
+                mCapturingControllerHotkey = which;
+                Toast.makeText(this, R.string.emulation_controller_hotkey_capture,
+                        Toast.LENGTH_LONG).show();
+              }
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .show();
   }
 
   private void setJoystickMode()

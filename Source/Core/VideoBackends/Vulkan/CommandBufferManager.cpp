@@ -11,6 +11,7 @@
 #include "Common/Thread.h"
 
 #include "VideoBackends/Vulkan/VulkanContext.h"
+#include "VideoBackends/Vulkan/VulkanLoader.h"
 #include "VideoCommon/Constants.h"
 
 namespace Vulkan
@@ -41,6 +42,12 @@ bool CommandBufferManager::Initialize()
     return false;
 
   return true;
+}
+
+void CommandBufferManager::MarkDeviceLost(const char* operation)
+{
+  if (!m_device_lost.exchange(true))
+    HandleDeviceLost(operation);
 }
 
 bool CommandBufferManager::CreateCommandBuffers()
@@ -260,6 +267,9 @@ void CommandBufferManager::WaitForFenceCounter(u64 fence_counter)
 
 void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
 {
+  if (HasDeviceLost())
+    return;
+
   CmdBufferResources& resources = m_command_buffers[index];
 
   // Ensure this command buffer has been submitted.
@@ -274,7 +284,14 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
   VkResult res =
       vkWaitForFences(g_vulkan_context->GetDevice(), 1, &resources.fence, VK_TRUE, UINT64_MAX);
   if (res != VK_SUCCESS)
+  {
     LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
+    if (res == VK_ERROR_DEVICE_LOST)
+    {
+      MarkDeviceLost("vkWaitForFences");
+      return;
+    }
+  }
 
   // Clean up any resources for command buffers between the last known completed buffer and this
   // now-completed command buffer. If we use >2 buffers, this may be more than one buffer.
@@ -304,6 +321,9 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
                                                VkSwapchainKHR present_swap_chain,
                                                uint32_t present_image_index)
 {
+  if (HasDeviceLost())
+    return;
+
   // End the current command buffer.
   CmdBufferResources& resources = GetCurrentCmdBufferResources();
   for (VkCommandBuffer command_buffer : resources.command_buffers)
@@ -312,10 +332,18 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
     if (res != VK_SUCCESS)
     {
       LOG_VULKAN_ERROR(res, "vkEndCommandBuffer failed: ");
+      if (res == VK_ERROR_DEVICE_LOST)
+      {
+        MarkDeviceLost("vkEndCommandBuffer");
+        return;
+      }
       PanicAlertFmt("Failed to end command buffer: {} ({})", VkResultToString(res),
                     static_cast<int>(res));
     }
   }
+
+  if (HasDeviceLost())
+    return;
 
   // Submitting off-thread?
   if (m_use_threaded_submission && submit_on_worker_thread && !wait_for_completion)
@@ -330,9 +358,15 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
 
     // Pass through to normal submission path.
     SubmitCommandBuffer(m_current_cmd_buffer, present_swap_chain, present_image_index);
+    if (HasDeviceLost())
+      return;
+
     if (wait_for_completion)
       WaitForCommandBufferCompletion(m_current_cmd_buffer);
   }
+
+  if (HasDeviceLost())
+    return;
 
   if (present_swap_chain != VK_NULL_HANDLE)
   {
@@ -376,6 +410,9 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
     frame_resources.current_descriptor_pool_index = 0;
   }
 
+  if (HasDeviceLost())
+    return;
+
   // Switch to next cmdbuffer.
   BeginCommandBuffer();
 }
@@ -384,6 +421,9 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
                                                VkSwapchainKHR present_swap_chain,
                                                u32 present_image_index)
 {
+  if (HasDeviceLost())
+    return;
+
   CmdBufferResources& resources = m_command_buffers[command_buffer_index];
 
   // This may be executed on the worker thread, so don't modify any state of the manager class.
@@ -422,6 +462,11 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
   if (res != VK_SUCCESS)
   {
     LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
+    if (res == VK_ERROR_DEVICE_LOST)
+    {
+      MarkDeviceLost("vkQueueSubmit");
+      return;
+    }
     PanicAlertFmt("Failed to submit command buffer: {} ({})", VkResultToString(res),
                   static_cast<int>(res));
   }
@@ -441,6 +486,13 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
 
     m_last_present_result = vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
     m_last_present_done.Set();
+    if (m_last_present_result == VK_ERROR_DEVICE_LOST)
+    {
+      m_last_present_failed.Set();
+      MarkDeviceLost("vkQueuePresentKHR");
+      return;
+    }
+
     if (m_last_present_result != VK_SUCCESS)
     {
       // VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.

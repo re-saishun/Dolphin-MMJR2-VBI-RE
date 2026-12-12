@@ -57,16 +57,61 @@ public final class FileBrowserHelper
   public static void openDirectoryPicker(FragmentActivity activity, HashSet<String> extensions,
           int requestCode)
   {
+    openDirectoryPicker(activity, extensions, requestCode,
+            Environment.getExternalStorageDirectory().getPath());
+  }
+
+  public static void openDirectoryPicker(FragmentActivity activity, HashSet<String> extensions,
+          int requestCode, String startPath)
+  {
     Intent i = new Intent(activity, CustomFilePickerActivity.class);
 
     i.putExtra(FilePickerActivity.EXTRA_ALLOW_MULTIPLE, false);
     i.putExtra(FilePickerActivity.EXTRA_ALLOW_CREATE_DIR, false);
     i.putExtra(FilePickerActivity.EXTRA_MODE, FilePickerActivity.MODE_DIR);
-    i.putExtra(FilePickerActivity.EXTRA_START_PATH,
-            Environment.getExternalStorageDirectory().getPath());
+    i.putExtra(FilePickerActivity.EXTRA_START_PATH, startPath);
     i.putExtra(CustomFilePickerActivity.EXTRA_EXTENSIONS, extensions);
 
     activity.startActivityForResult(i, requestCode);
+  }
+
+  public static void openUserDataDirectoryPicker(FragmentActivity activity, int requestCode)
+  {
+    List<File> storageRoots = new ArrayList<>();
+    storageRoots.add(Environment.getExternalStorageDirectory());
+
+    File[] appSpecificDirectories = activity.getExternalFilesDirs(null);
+    if (appSpecificDirectories != null)
+    {
+      for (File directory : appSpecificDirectories)
+      {
+        if (directory != null && Environment.isExternalStorageRemovable(directory))
+          storageRoots.add(directory);
+      }
+    }
+
+    if (storageRoots.size() == 1)
+    {
+      openDirectoryPicker(activity, new HashSet<>(), requestCode,
+              storageRoots.get(0).getAbsolutePath());
+      return;
+    }
+
+    String[] storageLabels = new String[storageRoots.size()];
+    storageLabels[0] = activity.getString(R.string.user_data_storage_internal);
+    for (int i = 1; i < storageRoots.size(); i++)
+    {
+      storageLabels[i] = activity.getString(R.string.user_data_storage_removable, i);
+    }
+
+    new AlertDialog.Builder(activity)
+            .setTitle(R.string.user_data_folder)
+            .setItems(storageLabels, (dialog, which) ->
+            {
+              openDirectoryPicker(activity, new HashSet<>(), requestCode,
+                      storageRoots.get(which).getAbsolutePath());
+            })
+            .show();
   }
 
   @Nullable

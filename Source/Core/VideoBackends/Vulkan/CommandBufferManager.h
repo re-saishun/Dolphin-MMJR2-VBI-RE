@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <functional>
@@ -30,6 +31,8 @@ public:
   ~CommandBufferManager();
 
   bool Initialize();
+  bool HasDeviceLost() const { return m_device_lost.load(); }
+  void MarkDeviceLost(const char* operation);
 
   // These command buffers are allocated per-frame. They are valid until the command buffer
   // is submitted, after that you should call these functions again.
@@ -140,6 +143,7 @@ private:
 
   u64 m_next_fence_counter = 1;
   u64 m_completed_fence_counter = 0;
+  std::atomic<bool> m_device_lost{false};
 
   std::array<FrameResources, NUM_FRAMES_IN_FLIGHT> m_frame_resources;
   std::array<CmdBufferResources, NUM_COMMAND_BUFFERS> m_command_buffers;

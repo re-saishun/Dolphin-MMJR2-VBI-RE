@@ -15,6 +15,7 @@ import android.view.MotionEvent;
 
 import org.dolphinemu.dolphinemu.NativeLibrary;
 import org.dolphinemu.dolphinemu.NativeLibrary.Hotkey;
+import org.dolphinemu.dolphinemu.activities.EmulationActivity;
 
 /**
  * Custom {@link BitmapDrawable} capable of storing
@@ -62,7 +63,18 @@ public final class InputOverlayDrawableHotkey
 
   public void refreshState()
   {
-    mEnabledState = NativeLibrary.getHotkeyState(mHotkeyId);
+    if (mHotkeyId == Hotkey.HK_PAUSE_EMULATION)
+    {
+      mEnabledState = EmulationActivity.getHasUserPausedEmulation();
+    }
+    else if (mHotkeyId == Hotkey.HK_OPEN_MENU || mHotkeyId == Hotkey.HK_EXIT_EMULATION)
+    {
+      mEnabledState = false;
+    }
+    else
+    {
+      mEnabledState = NativeLibrary.getHotkeyState(mHotkeyId);
+    }
   }
 
   /**

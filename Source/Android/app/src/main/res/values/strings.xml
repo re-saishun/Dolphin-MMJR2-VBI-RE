@@ -599,6 +599,20 @@ It can efficiently compress both junk data and encrypted Wii data.
     <string name="emulation_choose_doubletap">Double tap button</string>
     <string name="emulation_motion_controls">Motion Controls</string>
     <string name="emulation_hotkey">On-screen Hotkey</string>
+    <string name="emulation_controller_hotkeys">Configure controller hotkeys</string>
+    <string name="emulation_controller_hotkey_capture">Press a button on the gamepad to assign it.</string>
+    <string name="emulation_controller_hotkey_saved">Controller hotkey assigned.</string>
+    <string name="emulation_controller_hotkey_conflict">That button is already assigned to another hotkey.</string>
+    <string name="emulation_controller_hotkey_gamepad_required">Press a button on a physical gamepad.</string>
+    <string name="emulation_controller_hotkey_clear_all">Clear all controller hotkeys</string>
+    <string name="emulation_controller_hotkey_unassigned">Not assigned</string>
+    <string name="emulation_controller_hotkey_assignment">%1$s: %2$s</string>
+    <string name="emulation_hotkey_pause">Pause / resume emulation</string>
+    <string name="emulation_hotkey_menu">Open in-game menu</string>
+    <string name="emulation_hotkey_fast_forward">Fast forward</string>
+    <string name="emulation_hotkey_exit">Exit emulation</string>
+    <string name="emulation_hotkey_increase_internal_resolution">Increase internal resolution</string>
+    <string name="emulation_hotkey_decrease_internal_resolution">Decrease internal resolution</string>
     <string name="emulation_quick_settings">Quick Settings</string>
     <string name="open_settings_tooltip">Open settings</string>
 
@@ -702,8 +716,10 @@ It can efficiently compress both junk data and encrypted Wii data.
 	<string name="cheats_open_settings">Settings</string>
 	<string name="make_sure_continuous_scan_enabled">Please make sure Continuous Scanning is enabled in Core Settings.</string>
     <string name="user_data_folder">User data folder</string>
-    <string name="user_data_folder_description">Choose the root folder for Dolphin data. Close and reopen Dolphin after changing it.</string>
+    <string name="user_data_folder_description">Choose the root folder for Dolphin data. For an SD card, choose Dolphin\'s app-specific folder because Android restricts direct file access. Close and reopen Dolphin after changing it.</string>
     <string name="user_data_folder_saved">Folder saved. Close Dolphin completely and reopen it to apply the change.</string>
     <string name="user_data_folder_unwritable">The selected folder is not writable.</string>
+    <string name="user_data_storage_internal">Internal shared storage</string>
+    <string name="user_data_storage_removable">SD card %1$d (Dolphin app folder)</string>
     
 </resources>

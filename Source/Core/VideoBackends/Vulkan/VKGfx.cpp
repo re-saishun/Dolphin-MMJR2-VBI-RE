@@ -223,14 +223,21 @@ void VKGfx::WaitForGPUIdle()
 
 void VKGfx::BindBackbuffer(const ClearColor& clear_color)
 {
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
+
   StateTracker::GetInstance()->EndRenderPass();
 
   if (!g_command_buffer_mgr->CheckLastPresentDone())
     g_command_buffer_mgr->WaitForWorkerThreadIdle();
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
 
   // Handle host window resizes.
   CheckForSurfaceChange();
   CheckForSurfaceResize();
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
 
   // Check for exclusive fullscreen request.
   if (m_swap_chain->GetCurrentFullscreenState() != m_swap_chain->GetNextFullscreenState() &&
@@ -258,10 +265,18 @@ void VKGfx::BindBackbuffer(const ClearColor& clear_color)
     }
   }
 
+  if (res == VK_ERROR_DEVICE_LOST)
+  {
+    g_command_buffer_mgr->MarkDeviceLost("vkAcquireNextImageKHR");
+    return;
+  }
+
   if (res != VK_SUCCESS)
   {
     // Execute cmdbuffer before resizing, as the last frame could still be presenting.
     ExecuteCommandBuffer(false, true);
+    if (g_command_buffer_mgr->HasDeviceLost())
+      return;
 
     // Was this a lost exclusive fullscreen?
     if (res == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
@@ -284,8 +299,17 @@ void VKGfx::BindBackbuffer(const ClearColor& clear_color)
 
     res = m_swap_chain->AcquireNextImage();
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+    {
+      if (res == VK_ERROR_DEVICE_LOST)
+      {
+        g_command_buffer_mgr->MarkDeviceLost("vkAcquireNextImageKHR");
+        return;
+      }
+
       PanicAlertFmt("Failed to grab image from swap chain: {:#010X} {}", Common::ToUnderlying(res),
                     VkResultToString(res));
+      return;
+    }
   }
 
   // Transition from undefined (or present src, but it can be substituted) to
@@ -300,6 +324,9 @@ void VKGfx::BindBackbuffer(const ClearColor& clear_color)
 
 void VKGfx::PresentBackbuffer()
 {
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
+
   // End drawing to backbuffer
   StateTracker::GetInstance()->EndRenderPass();
 
@@ -334,6 +361,9 @@ bool VKGfx::IsFullscreen() const
 
 void VKGfx::ExecuteCommandBuffer(bool submit_off_thread, bool wait_for_completion)
 {
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
+
   StateTracker::GetInstance()->EndRenderPass();
 
   g_command_buffer_mgr->SubmitCommandBuffer(submit_off_thread, wait_for_completion);
@@ -348,6 +378,8 @@ void VKGfx::CheckForSurfaceChange()
 
   // Submit the current draws up until rendering the XFB.
   ExecuteCommandBuffer(false, true);
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
 
   // Clear the present failed flag, since we don't want to resize after recreating.
   g_command_buffer_mgr->CheckLastPresentFail();
@@ -375,6 +407,8 @@ void VKGfx::CheckForSurfaceResize()
 
   // Wait for the GPU to catch up since we're going to destroy the swap chain.
   ExecuteCommandBuffer(false, true);
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
 
   // Clear the present failed flag, since we don't want to resize after recreating.
   g_command_buffer_mgr->CheckLastPresentFail();
@@ -386,6 +420,9 @@ void VKGfx::CheckForSurfaceResize()
 
 void VKGfx::OnConfigChanged(u32 bits)
 {
+  if (g_command_buffer_mgr->HasDeviceLost())
+    return;
+
   AbstractGfx::OnConfigChanged(bits);
 
   if (bits & CONFIG_CHANGE_BIT_HOST_CONFIG)
@@ -395,6 +432,8 @@ void VKGfx::OnConfigChanged(u32 bits)
   if (m_swap_chain && (bits & CONFIG_CHANGE_BIT_VSYNC))
   {
     ExecuteCommandBuffer(false, true);
+    if (g_command_buffer_mgr->HasDeviceLost())
+      return;
     m_swap_chain->SetVSync(g_ActiveConfig.bVSyncActive);
   }
 
@@ -402,6 +441,8 @@ void VKGfx::OnConfigChanged(u32 bits)
   if (m_swap_chain && ((bits & CONFIG_CHANGE_BIT_STEREO_MODE) || (bits & CONFIG_CHANGE_BIT_HDR)))
   {
     ExecuteCommandBuffer(false, true);
+    if (g_command_buffer_mgr->HasDeviceLost())
+      return;
     m_swap_chain->RecreateSwapChain();
   }
 

@@ -235,6 +235,11 @@ public final class NativeLibrary
     public static final int HK_TOGGLE_EFB_ACCESS = 901;
     public static final int HK_TOGGLE_EFBCOPIES = 902;
     public static final int HK_TOGGLE_FAST_FORWARD = 903;
+    public static final int HK_PAUSE_EMULATION = 904;
+    public static final int HK_OPEN_MENU = 905;
+    public static final int HK_EXIT_EMULATION = 906;
+    public static final int HK_INCREASE_INTERNAL_RESOLUTION = 907;
+    public static final int HK_DECREASE_INTERNAL_RESOLUTION = 908;
   }
 
   /**

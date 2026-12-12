@@ -451,8 +451,8 @@ public final class SettingsFragmentPresenter
             MainPresenter.REQUEST_DIRECTORY, "/WFS"));
     sl.add(new RunRunnable(mContext, R.string.user_data_folder,
         R.string.user_data_folder_description, 0, 0, false,
-        () -> FileBrowserHelper.openDirectoryPicker((FragmentActivity) mContext,
-                new HashSet<>(), SettingsActivity.REQUEST_USER_DIRECTORY)));
+        () -> FileBrowserHelper.openUserDataDirectoryPicker((FragmentActivity) mContext,
+                SettingsActivity.REQUEST_USER_DIRECTORY)));
   }
 
   private void addGameCubeSettings(ArrayList<SettingsItem> sl)
