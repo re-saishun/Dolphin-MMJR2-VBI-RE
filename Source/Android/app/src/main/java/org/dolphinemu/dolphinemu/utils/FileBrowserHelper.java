@@ -51,6 +51,12 @@ public final class FileBrowserHelper
 
   public static void openDirectoryPicker(FragmentActivity activity, HashSet<String> extensions)
   {
+    openDirectoryPicker(activity, extensions, MainPresenter.REQUEST_DIRECTORY);
+  }
+
+  public static void openDirectoryPicker(FragmentActivity activity, HashSet<String> extensions,
+          int requestCode)
+  {
     Intent i = new Intent(activity, CustomFilePickerActivity.class);
 
     i.putExtra(FilePickerActivity.EXTRA_ALLOW_MULTIPLE, false);
@@ -60,7 +66,7 @@ public final class FileBrowserHelper
             Environment.getExternalStorageDirectory().getPath());
     i.putExtra(CustomFilePickerActivity.EXTRA_EXTENSIONS, extensions);
 
-    activity.startActivityForResult(i, MainPresenter.REQUEST_DIRECTORY);
+    activity.startActivityForResult(i, requestCode);
   }
 
   @Nullable
