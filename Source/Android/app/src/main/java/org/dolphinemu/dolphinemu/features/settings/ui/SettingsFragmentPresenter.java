@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
+import androidx.fragment.app.FragmentActivity;
 
 import androidx.preference.PreferenceManager;
 
@@ -49,7 +50,9 @@ import org.dolphinemu.dolphinemu.utils.BooleanSupplier;
 import org.dolphinemu.dolphinemu.utils.EGLHelper;
 import org.dolphinemu.dolphinemu.utils.ThreadUtil;
 import org.dolphinemu.dolphinemu.utils.WiiUtils;
+import org.dolphinemu.dolphinemu.utils.FileBrowserHelper;
 
+import java.util.HashSet;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -446,6 +449,10 @@ public final class SettingsFragmentPresenter
             R.string.resource_pack_path, 0, MainPresenter.REQUEST_DIRECTORY, "/ResourcePacks"));
     sl.add(new FilePicker(mContext, StringSetting.MAIN_WFS_PATH, R.string.wfs_path, 0,
             MainPresenter.REQUEST_DIRECTORY, "/WFS"));
+    sl.add(new RunRunnable(mContext, R.string.user_data_folder,
+        R.string.user_data_folder_description, 0, 0, false,
+        () -> FileBrowserHelper.openDirectoryPicker((FragmentActivity) mContext,
+                new HashSet<>(), SettingsActivity.REQUEST_USER_DIRECTORY)));
   }
 
   private void addGameCubeSettings(ArrayList<SettingsItem> sl)
