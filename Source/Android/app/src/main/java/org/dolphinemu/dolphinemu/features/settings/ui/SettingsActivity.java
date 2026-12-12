@@ -12,12 +12,14 @@ import android.view.Menu;
 import android.view.MenuInflater;
 import android.widget.Toast;
 
+import androidx.preference.PreferenceManager;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.fragment.app.FragmentTransaction;
 import androidx.lifecycle.ViewModelProvider;
 
+import org.dolphinemu.dolphinemu.utils.DirectoryInitialization;
 import org.dolphinemu.dolphinemu.NativeLibrary;
 import org.dolphinemu.dolphinemu.R;
 import org.dolphinemu.dolphinemu.databinding.ActivitySettingsBinding;
@@ -26,6 +28,7 @@ import org.dolphinemu.dolphinemu.ui.main.MainPresenter;
 import org.dolphinemu.dolphinemu.utils.FileBrowserHelper;
 
 import java.util.Set;
+import java.io.File;
 
 public final class SettingsActivity extends AppCompatActivity implements SettingsActivityView
 {
@@ -35,6 +38,7 @@ public final class SettingsActivity extends AppCompatActivity implements Setting
   private static final String ARG_IS_WII = "is_wii";
   private static final String FRAGMENT_TAG = "settings";
   private SettingsActivityPresenter mPresenter;
+  public static final int REQUEST_USER_DIRECTORY = 9001;
 
   private ProgressDialog dialog;
 
@@ -172,6 +176,28 @@ public final class SettingsActivity extends AppCompatActivity implements Setting
     // If the user picked a file, as opposed to just backing out.
     if (resultCode == RESULT_OK)
     {
+      if (requestCode == REQUEST_USER_DIRECTORY)
+      {
+        String path = FileBrowserHelper.getSelectedPath(result);
+        if (path == null)
+          return;
+
+        File folder = new File(path);
+        if (!folder.isDirectory() || !folder.canWrite())
+        {
+          Toast.makeText(this, R.string.user_data_folder_unwritable, Toast.LENGTH_LONG).show();
+          return;
+        }
+
+        PreferenceManager.getDefaultSharedPreferences(this)
+                .edit()
+                .putString(DirectoryInitialization.USER_DIRECTORY_KEY, path)
+                .apply();
+
+        Toast.makeText(this, R.string.user_data_folder_saved, Toast.LENGTH_LONG).show();
+        return;
+      }
+
       if (requestCode != MainPresenter.REQUEST_DIRECTORY)
       {
         Uri uri = canonicalizeIfPossible(result.getData());
