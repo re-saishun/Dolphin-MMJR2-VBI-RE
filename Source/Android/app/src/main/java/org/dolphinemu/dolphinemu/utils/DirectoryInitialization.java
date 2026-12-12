@@ -31,6 +31,7 @@ import java.io.OutputStream;
 public final class DirectoryInitialization
 {
   public static final String EXTRA_STATE = "directoryState";
+  public static final String USER_DIRECTORY_KEY = "user_directory";
   private static final int WiimoteNewVersion = 5;  // Last changed in PR 8907
   private static final MutableLiveData<DirectoryInitializationState> directoryState =
           new MutableLiveData<>(DirectoryInitializationState.NOT_YET_INITIALIZED);
@@ -63,7 +64,7 @@ public final class DirectoryInitialization
     {
       if (PermissionsHandler.hasWriteAccess(context))
       {
-        if (setDolphinUserDirectory())
+        if (setDolphinUserDirectory(context))
         {
           initializeInternalStorage(context);
           boolean wiimoteIniWritten = initializeExternalStorage(context);
@@ -93,45 +94,39 @@ public final class DirectoryInitialization
     }
   }
 
-  private static boolean setDolphinUserDirectory()
-   {
-    if (Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState()))
+  private static boolean setDolphinUserDirectory(Context context)
+  {
+    if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState()))
+      return false;
+
+    File externalPath = Environment.getExternalStorageDirectory();
+    if (externalPath == null)
+      return false;
+
+    String defaultPath = externalPath.getAbsolutePath() + "/mmjr2-vbi";
+    SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+    userPath = preferences.getString(USER_DIRECTORY_KEY, defaultPath);
+
+    if (userPath == null || userPath.trim().isEmpty())
+      userPath = defaultPath;
+
+    File userDirectory = new File(userPath);
+    if (!userDirectory.exists() && !userDirectory.mkdirs())
     {
-      File externalPath = Environment.getExternalStorageDirectory();
-      if (externalPath != null)
-      {
-        userPath = externalPath.getAbsolutePath() + "/mmjr2-vbi";
-        Log.debug("[DirectoryInitialization] User Dir: " + userPath);
-        NativeLibrary.SetUserDirectory(userPath);
-        return true;
-      }
+      Log.error("[DirectoryInitialization] Failed to create " + userPath);
+      return false;
     }
-    return false;
-   }
 
+    if (!userDirectory.isDirectory() || !userDirectory.canWrite())
+    {
+      Log.error("[DirectoryInitialization] User directory is not writable: " + userPath);
+      return false;
+    }
 
-//  private static boolean setDolphinUserDirectory()
-//  {
-//    if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState()))
-//      return false;
-//
-//    File externalPath = Environment.getExternalStorageDirectory();
-//    if (externalPath == null)
-//      return false;
-//
-//    userPath = externalPath.getAbsolutePath() + "/mmjr2-vbi";
-//    Log.debug("[DirectoryInitialization] User Dir: " + userPath);
-//    NativeLibrary.SetUserDirectory(userPath);
-//
-//    File cacheDir = context.getExternalCacheDir();
-//    if (cacheDir == null)
-//      return false;
-//
-//    Log.debug("[DirectoryInitialization] Cache Dir: " + cacheDir.getPath());
-//    NativeLibrary.SetCacheDirectory(cacheDir.getPath());
-//
-//    return true;
-//  }
+    Log.debug("[DirectoryInitialization] User Dir: " + userPath);
+    NativeLibrary.SetUserDirectory(userPath);
+    return true;
+  }
 
   private static void initializeInternalStorage(Context context)
   {
@@ -226,7 +221,7 @@ public final class DirectoryInitialization
             DirectoryInitializationState.DOLPHIN_DIRECTORIES_INITIALIZED;
   }
 
- public static LiveData<DirectoryInitializationState> getDolphinDirectoriesState()
+  public static LiveData<DirectoryInitializationState> getDolphinDirectoriesState()
   {
     return directoryState;
   }
@@ -244,7 +239,7 @@ public final class DirectoryInitialization
   public static String getLocalSettingFile(String gameId)
   {
     return getUserDirectory() + File.separator + "GameSettings" + File.separator + gameId +
-      ".ini";
+            ".ini";
   }
 
   private static boolean copyAsset(String asset, File output, Boolean overwrite, Context context)
