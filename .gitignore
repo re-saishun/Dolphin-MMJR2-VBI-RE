@@ -105,6 +105,8 @@ autoconfig
 overlays
 playlists
 !libretro-common/samples/playlists/
+!libretro-common/playlists/
+!libretro-common/include/playlists/
 states
 /cheats
 thumbnails
