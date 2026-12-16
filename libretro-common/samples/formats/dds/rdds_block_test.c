@@ -1,0 +1,725 @@
+/* rdds_block_test.c - the public block decoders against known blocks.
+ *
+ * BC1: colour0 = 0xF800 (pure red), colour1 = 0x001F (pure blue),
+ * indices all 0 -> sixteen red pixels, alpha 255. Then indices all 1 ->
+ * sixteen blue. Then the index pattern 0,1,2,3 in the first row: red,
+ * blue, 2/3 red + 1/3 blue, 1/3 red + 2/3 blue (colour0 > colour1, so
+ * the four-colour mode) -- the interpolation, which is where a decoder
+ * goes wrong if it does.
+ * BC2: the same colour block behind 64 bits of explicit alpha: nibble
+ * 0xF for pixel 0, 0x0 for pixel 1 -> alpha 255 then 0.
+ * BC3: the same colour block behind an alpha block with a0 = 200,
+ * a1 = 100 and indices 0 -> alpha 200 everywhere.
+ * BC7: a mode 6 block of all-zero payload after the mode bit decodes
+ * to a single colour with alpha; the value is not derivable by hand
+ * here, so the check is that the four decoders agree with the loader's
+ * own use of them -- the same static functions -- which the linkage
+ * itself guarantees. BC7 is therefore checked only to run and to write
+ * every pixel (a sentinel pattern is overwritten).
+ * BGRA: the _bgra block decoders give the RGBA ones' bytes with red and
+ * blue swapped, over many random blocks.
+ * Whole images: random BC1/BC2/BC3 DDS files, with edges (sizes not a
+ * multiple of 4), decoded by rdds_process_image for an RGBA and for a
+ * BGRA driver, each pixel checked against the block decoders. The
+ * loader's fast paths have their own fused decoders; they must agree
+ * with these texel for texel (a BC3 alpha ramp once truncated on the
+ * RGBA path and rounded on the BGRA one).
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <formats/rdds.h>
+#include <formats/image.h>
+
+typedef void (*block_fn)(const void *block, void *out, int pitch);
+
+static uint32_t rnd_state = 0x12345678u;
+static uint8_t rnd8(void)
+{
+   rnd_state = rnd_state * 1664525u + 1013904223u;
+   return (uint8_t)(rnd_state >> 24);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+   p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+   p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* A DDS file of random blocks: a 128-byte header, then the blocks */
+static uint8_t *make_dds(unsigned w, unsigned h, const char *fourcc,
+      unsigned block_size, size_t *len)
+{
+   size_t   n = (size_t)((w + 3) / 4) * ((h + 3) / 4) * block_size, i;
+   uint8_t *d = (uint8_t*)calloc(1, 128 + n);
+   memcpy(d, "DDS ", 4);
+   put32(d + 4, 124);
+   put32(d + 8, 0x1007 | 0x80000); /* caps, height, width, pixelformat, linear size */
+   put32(d + 12, h);
+   put32(d + 16, w);
+   put32(d + 20, (uint32_t)n);
+   put32(d + 28, 1);
+   put32(d + 76, 32);
+   put32(d + 80, 4);                 /* DDPF_FOURCC */
+   memcpy(d + 84, fourcc, 4);
+   put32(d + 108, 0x1000);           /* DDSCAPS_TEXTURE */
+   for (i = 0; i < n; i++)
+      d[128 + i] = rnd8();
+   *len = 128 + n;
+   return d;
+}
+
+/* rdds_process_image to the end; NULL on failure */
+static uint32_t *decode_image(uint8_t *dds, size_t len, bool rgba,
+      unsigned *w, unsigned *h)
+{
+   rdds_t *r   = rdds_alloc();
+   void   *buf = NULL;
+   int     ret;
+   rdds_set_buf_ptr(r, dds);
+   do
+      ret = rdds_process_image(r, &buf, len, w, h, rgba);
+   while (ret == IMAGE_PROCESS_NEXT);
+   rdds_free(r);
+   if (ret != IMAGE_PROCESS_END)
+   {
+      free(buf);
+      return NULL;
+   }
+   return (uint32_t*)buf;
+}
+
+/* Every pixel of the image, decoded for an RGBA or a BGRA driver, is the
+ * block decoder's texel: A<<24|B<<16|G<<8|R, or A<<24|R<<16|G<<8|B */
+static int check_image(const char *name, const char *fourcc,
+      unsigned block_size, block_fn dec, unsigned w, unsigned h)
+{
+   size_t    len;
+   uint8_t  *dds = make_dds(w, h, fourcc, block_size, &len);
+   unsigned  bx, by, bw = (w + 3) / 4, bh = (h + 3) / 4, iw, ih;
+   uint32_t *img[2];
+   int       mode, bad = 0;
+
+   img[0] = decode_image(dds, len, true,  &iw, &ih);
+   img[1] = decode_image(dds, len, false, &iw, &ih);
+   if (!img[0] || !img[1] || iw != w || ih != h)
+      bad = -1;
+   for (by = 0; bad >= 0 && by < bh; by++)
+      for (bx = 0; bx < bw; bx++)
+      {
+         uint8_t  t[64];
+         unsigned x, y;
+         dec(dds + 128 + ((size_t)by * bw + bx) * block_size, t, 16);
+         for (y = 0; y < 4; y++)
+            for (x = 0; x < 4; x++)
+            {
+               unsigned       px = bx * 4 + x, py = by * 4 + y;
+               const uint8_t *p  = t + (y * 4 + x) * 4;
+               uint32_t       want[2];
+               if (px >= w || py >= h)
+                  continue;
+               want[0] = ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16)
+                       | ((uint32_t)p[1] << 8) | p[0];
+               want[1] = ((uint32_t)p[3] << 24) | ((uint32_t)p[0] << 16)
+                       | ((uint32_t)p[1] << 8) | p[2];
+               for (mode = 0; mode < 2; mode++)
+                  if (img[mode][(size_t)py * w + px] != want[mode])
+                     bad++;
+            }
+      }
+   printf("  %s: %s %ux%u image, RGBA and BGRA, as the block decoder (%d wrong)\n",
+         bad == 0 ? "ok" : "FAIL", name, w, h, bad);
+   free(img[0]);
+   free(img[1]);
+   free(dds);
+   return bad == 0;
+}
+
+static int px(const uint8_t *out, int i, int r, int g, int b, int a)
+{
+   const uint8_t *p = out + i * 4;
+   return p[0] == r && p[1] == g && p[2] == b && p[3] == a;
+}
+
+static uint8_t *make_uncompressed(unsigned w, unsigned h,
+      const uint32_t *format, unsigned padding, size_t *len)
+{
+   unsigned bytes = format[0] / 8;
+   size_t pitch = (size_t)w * bytes + padding;
+   uint8_t *dds = (uint8_t*)malloc(128 + pitch * h);
+   unsigned x, y, b;
+   if (!dds)
+      return NULL;
+   memset(dds, 0, 128);
+   memset(dds + 128, 0xA5, pitch * h);
+   memcpy(dds, "DDS ", 4);
+   put32(dds + 4, 124);
+   put32(dds + 8, 0x100F); /* DDSD_PITCH */
+   put32(dds + 12, h);
+   put32(dds + 16, w);
+   put32(dds + 20, (uint32_t)pitch);
+   put32(dds + 76, 32);
+   put32(dds + 80, format[1]);
+   put32(dds + 88, format[0]);
+   for (b = 0; b < 4; b++)
+      put32(dds + 92 + b * 4, format[2 + b]);
+   put32(dds + 108, 0x1000);
+   for (y = 0; y < h; y++)
+      for (x = 0; x < w; x++)
+         for (b = 0; b < bytes; b++)
+            dds[128 + (size_t)y * pitch + (size_t)x * bytes + b]
+                  = (uint8_t)(x * 29 + y * 71 + b * 43);
+   *len = 128 + pitch * h;
+   return dds;
+}
+
+static int check_pitch(void)
+{
+   static const uint32_t formats[][6] = {
+      {8, 0x20000, 0xFF, 0, 0, 0}, /* L8, byte lookup */
+      {8, 0x40, 0xE0, 0x1C, 3, 0}, /* R3G3B2 */
+      {16, 0x40, 0xF800, 0x7E0, 0x1F, 0}, /* RGB565, word lookup */
+      {16, 0x20001, 0xFF, 0, 0, 0xFF00}, /* A8L8 */
+      {24, 0x40, 0xFF0000, 0xFF00, 0xFF, 0}, /* byte shuffle */
+      {32, 0x41, 0xFF0000, 0xFF00, 0xFF, 0xFF000000},
+      {32, 0x41, 0x3FF, 0xFFC00, 0x3FF00000, 0xC0000000} /* scalar */
+   };
+   static const unsigned widths[] = {1, 3, 129};
+   static const unsigned heights[] = {1, 3, 129};
+   static const unsigned pads[] = {0, 1, 7, 16};
+   unsigned f, wi, hi, pi, mode, tail, cases = 0, bad = 0;
+   for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+      for (wi = 0; wi < 3; wi++)
+         for (hi = 0; hi < 3; hi++)
+            for (pi = 0; pi < 4; pi++)
+            {
+               unsigned w = widths[wi], h = heights[hi];
+               size_t packed_len, padded_len;
+               uint8_t *packed = make_uncompressed(w, h, formats[f],
+                     0, &packed_len);
+               uint8_t *padded = make_uncompressed(w, h, formats[f],
+                     pads[pi], &padded_len);
+               if (!packed || !padded)
+                  exit(2);
+               for (mode = 0; mode < 2; mode++)
+               {
+                  unsigned iw = 0, ih = 0;
+                  uint32_t *want = decode_image(packed, packed_len,
+                        mode != 0, &iw, &ih);
+                  for (tail = 0; tail < 2; tail++)
+                  {
+                     size_t len = padded_len - (tail ? pads[pi] : 0);
+                     uint32_t *got = decode_image(padded, len,
+                           mode != 0, &iw, &ih);
+                     if (!want || !got || iw != w || ih != h
+                           || memcmp(want, got, (size_t)w * h * 4))
+                        bad++;
+                     free(got);
+                     cases++;
+                  }
+                  free(want);
+               }
+               /* A missing final texel byte must fail before decoding. */
+               {
+                  unsigned iw = 0, ih = 0;
+                  uint32_t *got = decode_image(padded,
+                        padded_len - pads[pi] - 1, true, &iw, &ih);
+                  if (got)
+                     bad++;
+                  free(got);
+               }
+               free(packed);
+               free(padded);
+            }
+   /* Reject impossible pitches. Ignore the field without DDSD_PITCH,
+    * including a stray linear-size value on an uncompressed surface. */
+   for (mode = 0; mode < 5; mode++)
+   {
+      size_t len;
+      unsigned w = 0, h = 0;
+      uint8_t *dds = make_uncompressed(3, 3, formats[4], 0, &len);
+      uint32_t *got;
+      put32(dds + 20, mode == 0 ? 0 : (mode == 1 ? 8 : 0xFFFFFFFFu));
+      if (mode >= 3)
+         put32(dds + 8, mode == 3 ? 0x1007 : 0x81007);
+      got = decode_image(dds, len, true, &w, &h);
+      if ((mode < 3 && got) || (mode >= 3 && !got))
+         bad++;
+      free(got);
+      free(dds);
+   }
+   {
+      size_t len;
+      unsigned w, h;
+      uint8_t *dds = make_dds(4, 4, "DXT1", 8, &len);
+      uint32_t *got;
+      put32(dds + 8, 0x100F);
+      put32(dds + 20, 1); /* DDSD_PITCH has no meaning for BC blocks. */
+      got = decode_image(dds, len, true, &w, &h);
+      if (!got)
+         bad++;
+      free(got);
+      free(dds);
+   }
+   printf("  %s: DDS row pitch, %u comparisons, %u failures\n",
+         bad ? "FAIL" : "ok", cases, bad);
+   return !bad;
+}
+
+static uint8_t *make_dx10(const uint8_t *legacy, size_t len,
+      uint32_t dxgi, uint32_t alpha)
+{
+   uint8_t *dds = (uint8_t*)malloc(len + 20);
+   if (!dds)
+      exit(2);
+   memcpy(dds, legacy, 128);
+   memset(dds + 128, 0, 20);
+   memcpy(dds + 148, legacy + 128, len - 128);
+   put32(dds + 80, 4);
+   memcpy(dds + 84, "DX10", 4);
+   memset(dds + 88, 0xA5, 20); /* DXGI overrides legacy depth/masks. */
+   put32(dds + 128, dxgi);
+   put32(dds + 132, 3); /* TEXTURE2D */
+   put32(dds + 140, 1);
+   put32(dds + 144, alpha);
+   return dds;
+}
+
+static uint32_t straight_alpha(uint32_t pixel)
+{
+   unsigned alpha = pixel >> 24;
+   uint32_t result = pixel & 0xFF000000u;
+   unsigned shift;
+   if (!alpha)
+      return 0;
+   for (shift = 0; shift < 24; shift += 8)
+   {
+      double channel = (double)((pixel >> shift) & 255) * 255.0 / alpha;
+      unsigned value = channel >= 255.0 ? 255 : (unsigned)(channel + 0.5);
+      result |= (uint32_t)value << shift;
+   }
+   return result;
+}
+
+static uint32_t straight_rgb10(const uint8_t *p, bool rgba)
+{
+   uint32_t raw = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+   unsigned a = raw >> 30, c;
+   uint32_t result = (uint32_t)(a * 85) << 24;
+   if (!a)
+      return 0;
+   for (c = 0; c < 3; c++)
+   {
+      double channel = (double)((raw >> (c * 10)) & 1023)
+            * 3.0 * 255.0 / (1023.0 * a);
+      unsigned value = channel >= 255.0 ? 255 : (unsigned)(channel + 0.5);
+      unsigned shift = (rgba ? c : 2 - c) * 8;
+      result |= (uint32_t)value << shift;
+   }
+   return result;
+}
+
+static int check_dx10_uncompressed(void)
+{
+   /* DXGI codes and their legacy mask equivalents, not encoder defaults. */
+   static const uint32_t formats[][7] = {
+      {28, 32, 0x41, 0xFF, 0xFF00, 0xFF0000, 0xFF000000},
+      {29, 32, 0x41, 0xFF, 0xFF00, 0xFF0000, 0xFF000000},
+      {87, 32, 0x41, 0xFF0000, 0xFF00, 0xFF, 0xFF000000},
+      {91, 32, 0x41, 0xFF0000, 0xFF00, 0xFF, 0xFF000000},
+      {88, 32, 0x40, 0xFF0000, 0xFF00, 0xFF, 0},
+      {93, 32, 0x40, 0xFF0000, 0xFF00, 0xFF, 0},
+      {24, 32, 0x41, 0x3FF, 0xFFC00, 0x3FF00000, 0xC0000000},
+      {85, 16, 0x40, 0xF800, 0x7E0, 0x1F, 0},
+      {86, 16, 0x41, 0x7C00, 0x3E0, 0x1F, 0x8000},
+      {115, 16, 0x41, 0xF00, 0xF0, 0xF, 0xF000},
+      {61, 8, 0x40, 0xFF, 0, 0, 0},
+      {49, 16, 0x40, 0xFF, 0xFF00, 0, 0},
+      {56, 16, 0x40, 0xFFFF, 0, 0, 0},
+      {35, 32, 0x40, 0xFFFF, 0xFFFF0000, 0, 0},
+      {65, 8, 0x41, 0, 0, 0, 0xFF}
+   };
+   static const uint32_t alphas[] = {0, 1, 2, 3};
+   static const unsigned sizes[][2] = {{1, 1}, {3, 5}, {129, 129}};
+   unsigned f, a, sz, pad, order, cases = 0, bad = 0;
+   for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+      for (a = 0; a < 4; a++)
+         for (sz = 0; sz < 3; sz++)
+            for (pad = 0; pad < 2; pad++)
+            {
+               size_t len;
+               unsigned w = sizes[sz][0], h = sizes[sz][1];
+               uint8_t *legacy = make_uncompressed(w, h, formats[f] + 1,
+                     pad ? 7 : 0, &len);
+               uint8_t *dds;
+               if (!legacy)
+                  exit(2);
+               dds = make_dx10(legacy, len, formats[f][0], alphas[a]);
+               for (order = 0; order < 2; order++)
+               {
+                  unsigned iw = 0, ih = 0;
+                  uint32_t *want = decode_image(legacy, len,
+                        order != 0, &iw, &ih);
+                  uint32_t *got = decode_image(dds, len + 20,
+                        order != 0, &iw, &ih);
+                  unsigned i;
+                  if (want && alphas[a] == 3)
+                     for (i = 0; i < w * h; i++)
+                        want[i] |= 0xFF000000u;
+                  if (want && alphas[a] == 2)
+                  {
+                     for (i = 0; i < w * h; i++)
+                        if (formats[f][0] == 24)
+                           want[i] = straight_rgb10(legacy + 128
+                                 + (size_t)(i / w) * (w * 4 + (pad ? 7 : 0))
+                                 + (i % w) * 4, order != 0);
+                        else
+                           want[i] = straight_alpha(want[i]);
+                  }
+                  if (!want || !got || iw != w || ih != h
+                        || memcmp(want, got, (size_t)w * h * 4))
+                     bad++;
+                  free(want);
+                  free(got);
+                  cases++;
+               }
+               /* Last pixel short, even with no final row padding. */
+               {
+                  unsigned iw, ih;
+                  uint32_t *got = decode_image(dds,
+                        len + 20 - (pad ? 7 : 0) - 1, true, &iw, &ih);
+                  if (got)
+                     bad++;
+                  free(got);
+               }
+               free(dds);
+               free(legacy);
+            }
+   {
+      size_t len;
+      unsigned i, w, h;
+      uint8_t *legacy = make_uncompressed(3, 5, formats[0] + 1, 0, &len);
+      uint8_t *dds = make_dx10(legacy, len, 28, 1);
+      static const unsigned offsets[] = {128, 128, 132, 136, 140,
+         140, 144, 144, 144};
+      static const uint32_t values[] = {30, 2, 4, 4, 0, 2, 5, 4, 7};
+      for (i = 128; i <= 148; i++)
+      {
+         uint32_t *got = decode_image(dds, i, true, &w, &h);
+         if (got)
+            bad++;
+         free(got);
+      }
+      for (i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++)
+      {
+         uint32_t old;
+         uint32_t *got;
+         unsigned off = offsets[i];
+         old = (uint32_t)dds[off] | ((uint32_t)dds[off + 1] << 8)
+               | ((uint32_t)dds[off + 2] << 16)
+               | ((uint32_t)dds[off + 3] << 24);
+         put32(dds + off, values[i]);
+         got = decode_image(dds, len + 20, true, &w, &h);
+         if (got)
+            bad++;
+         free(got);
+         put32(dds + off, old);
+      }
+      free(dds);
+      free(legacy);
+   }
+   printf("  %s: DX10 uncompressed, %u comparisons, %u failures\n",
+         bad ? "FAIL" : "ok", cases, bad);
+   return !bad;
+}
+
+static int check_premultiplied_pixels(void)
+{
+   static const uint8_t input[] = {
+      32, 16, 8, 64, 0, 0, 0, 0, 200, 100, 50, 0,
+      255, 0, 1, 1, 17, 83, 201, 255
+   };
+   static const uint8_t expected[] = {
+      128, 64, 32, 64, 0, 0, 0, 0, 0, 0, 0, 0,
+      255, 0, 255, 1, 17, 83, 201, 255
+   };
+   static const uint32_t format[] = {
+      32, 0x41, 0xFF, 0xFF00, 0xFF0000, 0xFF000000u
+   };
+   size_t len;
+   unsigned order, bad = 0;
+   uint8_t *legacy = make_uncompressed(5, 1, format, 0, &len);
+   uint8_t *dds;
+   if (!legacy)
+      exit(2);
+   memcpy(legacy + 128, input, sizeof(input));
+   dds = make_dx10(legacy, len, 28, 2);
+   for (order = 0; order < 2; order++)
+   {
+      unsigned w, h, i;
+      uint32_t *got = decode_image(dds, len + 20, order != 0, &w, &h);
+      if (!got || w != 5 || h != 1)
+         bad++;
+      else
+         for (i = 0; i < 5; i++)
+         {
+            const uint8_t *p = expected + i * 4;
+            uint32_t want = ((uint32_t)p[3] << 24) | ((uint32_t)p[1] << 8)
+                  | ((uint32_t)p[order ? 2 : 0] << 16) | p[order ? 0 : 2];
+            if (got[i] != want)
+               bad++;
+         }
+      free(got);
+   }
+   free(dds);
+   free(legacy);
+   printf("  %s: DX10 premultiplied alpha pixel values\n", bad ? "FAIL" : "ok");
+   return !bad;
+}
+
+static int check_dx10_channels(void)
+{
+   static const uint32_t formats[][7] = {
+      {61, 8, 0x40, 0xFF, 0, 0, 0},
+      {49, 16, 0x40, 0xFF, 0xFF00, 0, 0},
+      {56, 16, 0x40, 0xFFFF, 0, 0, 0},
+      {35, 32, 0x40, 0xFFFF, 0xFFFF0000u, 0, 0},
+      {65, 8, 0x41, 0, 0, 0, 0xFF}
+   };
+   static const unsigned samples[] = {0, 1, 128, 129, 32767, 32768, 65534, 65535};
+   unsigned f, alpha, order, bad = 0, cases = 0;
+   for (f = 0; f < 5; f++)
+      for (alpha = 0; alpha < 4; alpha++)
+      {
+         size_t len;
+         unsigned i, bytes = formats[f][1] / 8;
+         uint8_t *legacy = make_uncompressed(8, 1, formats[f] + 1, 3, &len);
+         uint8_t *dds;
+         if (!legacy)
+            exit(2);
+         for (i = 0; i < 8; i++)
+         {
+            uint8_t *p = legacy + 128 + i * bytes;
+            unsigned value = samples[i], other = 65535 - value;
+            p[0] = (uint8_t)value;
+            if (f == 1)
+               p[1] = (uint8_t)other;
+            if (f == 2 || f == 3)
+               p[1] = (uint8_t)(value >> 8);
+            if (f == 3)
+            {
+               p[2] = (uint8_t)other;
+               p[3] = (uint8_t)(other >> 8);
+            }
+         }
+         dds = make_dx10(legacy, len, formats[f][0], alpha);
+         for (order = 0; order < 2; order++)
+         {
+            unsigned w, h;
+            uint32_t *got = decode_image(dds, len + 20 - 3, order != 0, &w, &h);
+            if (!got || w != 8 || h != 1)
+               bad++;
+            else
+               for (i = 0; i < 8; i++)
+               {
+                  unsigned value = samples[i], other = 65535 - value;
+                  unsigned r = 0, g = 0, a = 255;
+                  uint32_t want;
+                  if (f < 2)
+                     r = value & 255;
+                  else if (f < 4)
+                     r = value / 256;
+                  if (f == 1)
+                     g = other & 255;
+                  if (f == 3)
+                     g = other / 256;
+                  if (f == 4 && alpha != 3)
+                     a = value & 255;
+                  want = ((uint32_t)a << 24) | ((uint32_t)g << 8)
+                        | ((uint32_t)r << (order ? 0 : 16));
+                  if (got[i] != want)
+                     bad++;
+               }
+            free(got);
+            cases++;
+         }
+         free(dds);
+         free(legacy);
+      }
+   {
+      static const unsigned refused[] = {33, 34, 36, 37, 38, 48, 50, 51,
+         52, 53, 54, 55, 57, 58, 59, 60, 62, 63, 64};
+      size_t len;
+      uint8_t *legacy = make_uncompressed(1, 1, formats[3] + 1, 0, &len);
+      uint8_t *dds = make_dx10(legacy, len, 35, 1);
+      unsigned i, w, h;
+      for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+      {
+         uint32_t *got;
+         put32(dds + 128, refused[i]);
+         got = decode_image(dds, len + 20, true, &w, &h);
+         if (got)
+            bad++;
+         free(got);
+      }
+      free(dds);
+      free(legacy);
+   }
+   printf("  %s: DX10 R/RG/A channel values, %u comparisons, %u failures\n",
+         bad ? "FAIL" : "ok", cases, bad);
+   return !bad;
+}
+
+int main(void)
+{
+   uint8_t out[64];
+   int ok = 1;
+   setvbuf(stdout, NULL, _IONBF, 0);
+   printf("rdds blocks\n");
+
+   /* BC1: c0 = F800, c1 = 001F, little-endian in the block */
+   {
+      uint8_t bc1_red[8]  = { 0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
+      uint8_t bc1_blue[8] = { 0x00, 0xF8, 0x1F, 0x00, 0x55, 0x55, 0x55, 0x55 };
+      uint8_t bc1_mix[8]  = { 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0x00, 0x00, 0x00 }; /* row 0: 00 01 10 11 */
+      int i, good;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc1(bc1_red, out, 16);
+      for (good = 1, i = 0; i < 16; i++) good &= px(out, i, 255, 0, 0, 255);
+      printf("  %s: BC1 all index 0 -> sixteen red\n", good ? "ok" : "FAIL"); ok &= good;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc1(bc1_blue, out, 16);
+      for (good = 1, i = 0; i < 16; i++) good &= px(out, i, 0, 0, 255, 255);
+      printf("  %s: BC1 all index 1 -> sixteen blue\n", good ? "ok" : "FAIL"); ok &= good;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc1(bc1_mix, out, 16);
+      good = px(out, 0, 255, 0, 0, 255) && px(out, 1, 0, 0, 255, 255)
+          && out[8] > 150 && out[10] < 100 && out[11] == 255      /* 2/3 red */
+          && out[12] < 100 && out[14] > 150 && out[15] == 255;    /* 2/3 blue */
+      printf("  %s: BC1 four-colour interpolation in row 0 (%u,%u,%u / %u,%u,%u)\n", good ? "ok" : "FAIL", out[8], out[9], out[10], out[12], out[13], out[14]); ok &= good;
+   }
+   /* BC2: explicit alpha, then the same colour block */
+   {
+      uint8_t bc2[16] = { 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   /* nibbles: px0 = F, px1 = 0 */
+                          0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
+      int good;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc2(bc2, out, 16);
+      good = px(out, 0, 255, 0, 0, 255) && px(out, 1, 255, 0, 0, 0);
+      printf("  %s: BC2 explicit alpha 255 then 0 over red\n", good ? "ok" : "FAIL"); ok &= good;
+   }
+   /* BC3: interpolated alpha a0 = 200, a1 = 100, all indices 0 */
+   {
+      uint8_t bc3[16] = { 200, 100, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                          0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
+      int i, good;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc3(bc3, out, 16);
+      for (good = 1, i = 0; i < 16; i++) good &= px(out, i, 255, 0, 0, 200);
+      printf("  %s: BC3 alpha a0 everywhere over red\n", good ? "ok" : "FAIL"); ok &= good;
+   }
+   /* BC3: the ramp rounds. a0 = 255, a1 = 0, index 2 = 6/7 of a0 =
+    * 218.57..., which is 219 rounded and 218 truncated; index 7 (1/7) is
+    * 36.43 -> 36 either way, so index 2 is the one that tells. Row 0
+    * indices: 2 7 0 1 -> alpha 219, 36, 255, 0. */
+   {
+      uint8_t bc3[16] = { 255, 0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                          0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
+      int good;
+      /* 3-bit indices, LSB first: px0 = 2, px1 = 7, px2 = 0, px3 = 1 ->
+       * 2 | 7 << 3 | 0 << 6 | 1 << 9 = 0x23A -> bytes 0x3A, 0x02 */
+      bc3[2] = 0x3A; bc3[3] = 0x02;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc3(bc3, out, 16);
+      good = out[3] == 219 && out[7] == 36 && out[11] == 255 && out[15] == 0;
+      printf("  %s: BC3 ramp rounds: 6/7 of 255 -> %u (219 rounded, 218 truncated), 1/7 -> %u\n", good ? "ok" : "FAIL", out[3], out[7]); ok &= good;
+   }
+   /* BC7: mode 6, runs and writes every pixel */
+   {
+      uint8_t bc7[16] = { 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };  /* bit 6 set: mode 6 */
+      int i, untouched = 0;
+      memset(out, 0xAA, sizeof(out)); rdds_decode_block_bc7(bc7, out, 16);
+      for (i = 0; i < 64; i++) untouched += (out[i] == 0xAA);
+      printf("  %s: BC7 mode 6 wrote every byte (%d untouched)\n", untouched == 0 ? "ok" : "FAIL", untouched); ok &= (untouched == 0);
+   }
+   /* pitch: rows land where the pitch says */
+   {
+      uint8_t wide[4 * 32];
+      uint8_t bc1_red[8] = { 0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
+      int good;
+      memset(wide, 0x11, sizeof(wide)); rdds_decode_block_bc1(bc1_red, wide, 32);
+      good = wide[0] == 255 && wide[16] == 0x11 && wide[32] == 255 && wide[3 * 32] == 255;
+      printf("  %s: pitch 32 leaves the gap between rows untouched\n", good ? "ok" : "FAIL"); ok &= good;
+   }
+   /* BGRA block decoders: the RGBA bytes, red and blue swapped */
+   {
+      static const block_fn rgba_fn[3] = { rdds_decode_block_bc1, rdds_decode_block_bc2, rdds_decode_block_bc3 };
+      static const block_fn bgra_fn[3] = { rdds_decode_block_bc1_bgra, rdds_decode_block_bc2_bgra, rdds_decode_block_bc3_bgra };
+      int f, n, i, bad = 0;
+      for (f = 0; f < 3; f++)
+         for (n = 0; n < 20000; n++)
+         {
+            uint8_t blk[16], a[64], b[64];
+            for (i = 0; i < 16; i++)
+               blk[i] = rnd8();
+            rgba_fn[f](blk, a, 16);
+            bgra_fn[f](blk, b, 16);
+            for (i = 0; i < 16; i++)
+               bad += a[i * 4] != b[i * 4 + 2] || a[i * 4 + 1] != b[i * 4 + 1]
+                   || a[i * 4 + 2] != b[i * 4] || a[i * 4 + 3] != b[i * 4 + 3];
+         }
+      printf("  %s: BC1/BC2/BC3 BGRA = RGBA with red and blue swapped, 60000 random blocks (%d wrong)\n",
+            bad ? "FAIL" : "ok", bad);
+      ok &= !bad;
+   }
+   /* Whole images, edges included */
+   ok &= check_image("BC1", "DXT1",  8, rdds_decode_block_bc1, 64, 64);
+   ok &= check_image("BC1", "DXT1",  8, rdds_decode_block_bc1, 37, 29);
+   ok &= check_image("BC2", "DXT3", 16, rdds_decode_block_bc2, 64, 64);
+   ok &= check_image("BC2", "DXT3", 16, rdds_decode_block_bc2, 37, 29);
+   ok &= check_image("BC3", "DXT5", 16, rdds_decode_block_bc3, 64, 64);
+   ok &= check_image("BC3", "DXT5", 16, rdds_decode_block_bc3, 37, 29);
+   /* Signed BC4/BC5 (BC4S/BC5S): endpoints are two's complement,
+    * -127..127, shown as value + 128 (-1.0 -> 1, 0.0 -> 128, +1.0 -> 255).
+    * Read as unsigned, -127 (0x81) came out 129 and 0 stayed 0. */
+   {
+      static const struct { const char *fourcc; unsigned bs; uint8_t blk[16]; uint32_t want; } s[] = {
+         /* red -127 (0x81), all indices 0; B and A as for a missing channel */
+         { "BC4S",  8, { 0x81, 0x00 }, 0xFF808001u },
+         /* red 0, green +127, all indices 0 */
+         { "BC5S", 16, { 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x7F, 0x00 }, 0xFF80FF80u },
+         /* red -127, green -64 (0xC0), all indices 0 */
+         { "BC5S", 16, { 0x81, 0x00, 0, 0, 0, 0, 0, 0, 0xC0, 0x00 }, 0xFF804001u },
+         /* red -128 (0x80) is -1.0 like -127, so 1 */
+         { "BC4S",  8, { 0x80, 0x00 }, 0xFF808001u },
+         /* red -128/-127 both -1.0: 4-value mode, index 7 is +1.0 -> 255 */
+         { "BC4S",  8, { 0x80, 0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, 0xFF8080FFu },
+         /* same mode, index 6 (0b110 in every texel) is -1.0 -> 1, not 0 */
+         { "BC4S",  8, { 0x00, 0x7F, 0xB6, 0x6D, 0xDB, 0xB6, 0x6D, 0xDB }, 0xFF808001u },
+      };
+      int k;
+      for (k = 0; k < (int)(sizeof(s) / sizeof(s[0])); k++)
+      {
+         size_t    len;
+         uint8_t  *dds = make_dds(4, 4, s[k].fourcc, s[k].bs, &len);
+         unsigned  iw, ih, i, bad = 0;
+         uint32_t *img;
+         memcpy(dds + 128, s[k].blk, s[k].bs);
+         img = decode_image(dds, len, true, &iw, &ih);
+         if (!img || iw != 4 || ih != 4)
+            bad = 16;
+         else
+            for (i = 0; i < 16; i++)
+               bad += img[i] != s[k].want;
+         printf("  %s: %s signed endpoints -> 0x%08X (%u wrong, got 0x%08X)\n",
+               bad ? "FAIL" : "ok", s[k].fourcc, (unsigned)s[k].want, bad,
+               img ? (unsigned)img[0] : 0u);
+         ok &= !bad;
+         free(img);
+         free(dds);
+      }
+   }
+   ok &= check_pitch();
+   ok &= check_dx10_uncompressed();
+   ok &= check_premultiplied_pixels();
+   ok &= check_dx10_channels();
+   printf(ok ? "rdds blocks: ok\n" : "rdds blocks: FAILED\n");
+   return ok ? 0 : 1;
+}

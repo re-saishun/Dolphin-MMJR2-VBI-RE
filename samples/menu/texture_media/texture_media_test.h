@@ -1,0 +1,1998 @@
+/* Real menus/frontend/codecs: null mode uses a memory texture sink;
+ * explicit native mode presents and captures the fullscreen movie. */
+#if defined(TEST_MATERIALUI)
+#include "../../../gfx/gfx_thumbnail.h"
+static gfx_thumbnail_t *test_row_thumbnail;
+static unsigned test_preview_width;
+static unsigned test_shader_taps;
+static bool test_shader_tap(void *user)
+{
+   (void)user;
+   test_shader_taps++;
+   return true;
+}
+#define gfx_thumbnail_draw(user, video, thumb, x, y, dims, align, alpha, scale, shadow) \
+   do { test_row_thumbnail = (thumb); test_preview_width = VIDEO_SCALE_W(dims); \
+      gfx_thumbnail_draw(user, video, thumb, x, y, dims, align, alpha, scale, shadow); } while (0)
+#include "../../../menu/drivers/materialui.c"
+#undef gfx_thumbnail_draw
+typedef materialui_handle_t test_viewer_t;
+#define TEST_IDENT "glui"
+static bool test_showing(test_viewer_t *v) { return (v->flags&MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)!=0; }
+static bool test_fade_ready(test_viewer_t *v) { return v->fullscreen_thumbnail_alpha>=0.9999f; }
+static gfx_thumbnail_t *test_thumbnail(test_viewer_t *v) { return &v->browser_thumbnail; }
+static void test_prepare(test_viewer_t *v)
+{
+   file_list_t *list = MENU_LIST_GET_SELECTION(menu_state_get_ptr()->entries.list, 0);
+   v->flags &= ~(MUI_FLAG_IS_PLAYLIST | MUI_FLAG_IS_EXPLORE_LIST);
+   v->flags |= MUI_FLAG_IS_FILE_LIST;
+   v->list_view_type = MUI_LIST_VIEW_DEFAULT;
+   v->first_onscreen_entry = 0;
+   v->last_onscreen_entry = list && list->size ? list->size - 1 : 0;
+}
+static enum menu_action test_action(test_viewer_t *v,enum menu_action a) { return materialui_parse_menu_entry_action(v,a); }
+static int test_release(test_viewer_t *v,unsigned x,unsigned y) { return materialui_pointer_up(v,x,y,0,MENU_INPUT_GESTURE_TAP,NULL,NULL,0); }
+#elif defined(TEST_XMB)
+#include "../../../menu/drivers/xmb.c"
+typedef xmb_handle_t test_viewer_t;
+#define TEST_IDENT "xmb"
+static bool test_showing(test_viewer_t *v) { return v->show_fullscreen_thumbnails; }
+static bool test_fade_ready(test_viewer_t *v) { return v->fullscreen_thumbnail_alpha>=0.9999f; }
+static gfx_thumbnail_t *test_thumbnail(test_viewer_t *v) { return (v->thumbnails.left.anim_sess||v->thumbnails.left.texture)?&v->thumbnails.left:&v->thumbnails.right; }
+static void test_prepare(test_viewer_t *v) { v->is_playlist=v->is_explore_list=false;v->is_file_list=true;v->depth=2; }
+static enum menu_action test_action(test_viewer_t *v,enum menu_action a) { return xmb_parse_menu_entry_action(v,a); }
+static int test_release(test_viewer_t *v,unsigned x,unsigned y) { return xmb_pointer_up(v,x,y,0,MENU_INPUT_GESTURE_TAP,NULL,NULL,0); }
+#else
+#include "../../../gfx/gfx_thumbnail.h"
+static void *test_bar_session;
+#define gfx_thumbnail_draw(user, video, thumb, x, y, dims, align, alpha, scale, shadow) \
+   do { test_bar_session = (thumb)->anim_sess; \
+      gfx_thumbnail_draw(user, video, thumb, x, y, dims, align, alpha, scale, shadow); } while (0)
+#include "../../../menu/drivers/ozone.c"
+#undef gfx_thumbnail_draw
+typedef ozone_handle_t test_viewer_t;
+#define TEST_IDENT "ozone"
+static bool test_showing(test_viewer_t *v) { return (v->flags2&OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS)!=0; }
+static bool test_fade_ready(test_viewer_t *v) { return v->animations.fullscreen_thumbnail_alpha>=0.9999f; }
+static gfx_thumbnail_t *test_thumbnail(test_viewer_t *v) { return (v->thumbnails.left.anim_sess||v->thumbnails.left.texture)?&v->thumbnails.left:&v->thumbnails.right; }
+static void test_prepare(test_viewer_t *v) { v->flags&=~(OZONE_FLAG_IS_PLAYLIST|OZONE_FLAG_IS_EXPLORE_LIST|OZONE_FLAG_CURSOR_IN_SIDEBAR);v->flags|=OZONE_FLAG_IS_FILE_LIST;v->depth=2; }
+static enum menu_action test_action(test_viewer_t *v,enum menu_action a) { return ozone_parse_menu_entry_action(v,true,true,a); }
+static int test_release(test_viewer_t *v,unsigned x,unsigned y) { return ozone_pointer_up(v,x,y,0,MENU_INPUT_GESTURE_TAP,NULL,NULL,0); }
+#endif
+#include "../../../retroarch.h"
+#include "../../../tasks/task_content.h"
+#include "../../../paths.h"
+#include "../../../frontend/frontend.h"
+#include "../../../driver.h"
+#include <time/rtime.h>
+#ifdef _WIN32
+#include "../../../gfx/common/win32_common.h"
+#endif
+#include <retro_timers.h>
+#include "../../../gfx/gfx_surface.h"
+#include "../../../gfx/gfx_anim_preview.h"
+
+static unsigned test_hdr_transfer(void)
+{
+   const char *transfer=getenv("MEDIA_TEST_HDR_TRANSFER");
+   return transfer?(!strcmp(transfer,"18")?18:0):16;
+}
+
+static bool test_hdr_import_matches(test_viewer_t *viewer, unsigned cll, unsigned fall)
+{
+   gfx_surface_t *surface=(gfx_surface_t*)test_thumbnail(viewer)->anim_surface;
+   return surface&&surface->imported
+      &&(surface->import.pixfmt==IMAGE_PIXFMT_P010||surface->import.pixfmt==IMAGE_PIXFMT_YUV10_FP16)
+      &&surface->import.color.max_cll==cll&&surface->import.color.max_fall==fall
+      &&surface->import.color.transfer==test_hdr_transfer()&&surface->import.color.primaries==9
+      &&surface->import.color.matrix==9;
+}
+
+#include "archive_image_test.h"
+static unsigned failures, uploads;
+static uint32_t uploaded_pixels;
+static bool native_gpu;
+static uint32_t native_background[320 * 240];
+#define CHECK(message, cond) do { bool passed=(cond)!=0; \
+   printf("%s: %s\n",passed?"ok":"FAIL",message); if(!passed)failures++; } while(0)
+
+static unsigned wheel_actions, wheel_scrolls;
+static int count_wheel_action(void *data, menu_entry_t *entry, size_t i, enum menu_action action)
+{
+   if (action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT
+         || action == MENU_ACTION_UP || action == MENU_ACTION_DOWN)
+      wheel_actions++;
+   return 0;
+}
+
+static bool count_wheel_scroll(void *data, int notches)
+{
+   wheel_scrolls++;
+   return true;
+}
+
+static void test_wheel_input(struct menu_state *menu_st, unsigned flags)
+{
+   menu_st->input_pointer_hw_state.flags = flags;
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(),
+         config_get_ptr(), MENU_ACTION_NOOP, cpu_features_get_time_usec());
+}
+
+static void test_keyboard_wheel(struct menu_state *menu_st)
+{
+   const menu_ctx_driver_t *original = menu_st->driver_ctx;
+   menu_ctx_driver_t driver = *original;
+   unsigned saved_hw = menu_st->input_pointer_hw_state.flags;
+   unsigned saved_type = menu_st->input_state.pointer.type;
+
+   driver.entry_action = count_wheel_action;
+   driver.wheel_scroll = count_wheel_scroll;
+   menu_st->driver_ctx = &driver;
+   menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+   menu_st->flags |= MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+   wheel_actions = wheel_scrolls = 0;
+   test_wheel_input(menu_st, MENU_INP_PTR_FLG_PRESS_LEFT | MENU_INP_PTR_FLG_PRESS_UP);
+   test_wheel_input(menu_st, MENU_INP_PTR_FLG_PRESS_RIGHT | MENU_INP_PTR_FLG_PRESS_DOWN);
+   CHECK("keyboard blocks wheel navigation on both axes", !wheel_actions && !wheel_scrolls);
+   menu_st->flags &= ~MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+   test_wheel_input(menu_st, MENU_INP_PTR_FLG_PRESS_RIGHT);
+   CHECK("held tilt stays inert when the keyboard closes", !wheel_actions && !wheel_scrolls);
+   test_wheel_input(menu_st, 0);
+   test_wheel_input(menu_st, MENU_INP_PTR_FLG_PRESS_LEFT | MENU_INP_PTR_FLG_PRESS_DOWN);
+   CHECK("fresh wheel and tilt input resume after release",
+         wheel_actions == 1 && wheel_scrolls == 1);
+   test_wheel_input(menu_st, 0);
+   menu_st->input_pointer_hw_state.flags = saved_hw;
+   menu_st->input_state.pointer.type = saved_type;
+   menu_st->driver_ctx = original;
+}
+
+static uintptr_t memory_texture(void *video, void *data, bool threaded,
+      enum texture_filter_type filter)
+{
+   const struct texture_image *image = (const struct texture_image*)data;
+   size_t i;
+   (void)video; (void)threaded; (void)filter;
+   if (!image || !image->pixels || !image->width || !image->height) return 0;
+   media_archive_upload_hash = media_archive_hash(image->pixels, (size_t)image->width * image->height * 4);
+   for (i=0;i<(size_t)image->width*image->height;i++) uploaded_pixels|=image->pixels[i];
+   return ++uploads;
+}
+static void memory_unload(void *data, bool threaded, uintptr_t id)
+{ (void)data; (void)threaded; (void)id; }
+
+static void render(struct menu_state *menu_st)
+{
+   unsigned dims=native_gpu?video_driver_get_ui_dims():VIDEO_SCALE_PACK(640,480);
+   if(native_gpu)menu_st->current_time_us=cpu_features_get_time_usec();
+   else menu_st->current_time_us+=1000;
+   if(native_gpu || getenv("MEDIA_TEST_MUSIC_ART"))
+      gfx_animation_update(menu_st->current_time_us,false,1.0f,dims);
+   menu_st->driver_ctx->render(menu_st->userdata,dims,false);
+   if(native_gpu)
+   {
+      video_driver_state_t *video=video_state_get_ptr();
+      if(menu_st->driver_ctx->set_texture)
+         menu_st->driver_ctx->set_texture(menu_st->userdata);
+      if(video->poke&&video->poke->set_texture_enable)
+         video->poke->set_texture_enable(video->data,true,false);
+      video_driver_frame(native_background,320,240,320*sizeof(uint32_t));
+      if (config_get_ptr()->bools.audio_enable)
+         audio_driver_menu_sample(false);
+   }
+}
+
+#ifdef TEST_MATERIALUI
+/* Dismiss the dialog while the original press is still held. Leave
+ * release to the caller so the next tap can arrive before another frame. */
+static void interrupt_media_press(struct menu_state *menu_st)
+{
+   menu_handle_t *menu = menu_st->driver_data;
+   const char *saved_text = menu->menu_state_text;
+   uint64_t saved_state = menu->state;
+   menu->menu_state_text = "Help";
+   BIT64_SET(menu->state, MENU_STATE_RENDER_MESSAGEBOX);
+   menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+   render(menu_st);
+   menu->menu_state_text = saved_text;
+   menu->state = saved_state;
+   menu_st->input_state.pointer.flags = 0;
+}
+#endif
+
+static void render_subtitles(struct menu_state *menu_st)
+{
+   render(menu_st);
+   /* Null video has no frame callback; exercise the shared draw stage. */
+   if (!native_gpu)
+   {
+      test_viewer_t *viewer = (test_viewer_t*)menu_st->userdata;
+      menu_media_controls_frame(&viewer->media);
+      menu_media_controls_draw(&viewer->media, disp_get_ptr(), NULL,
+            VIDEO_SCALE_PACK(640, 480), NULL);
+   }
+}
+
+#include "native_media_capture.h"
+static uint32_t test_archive_picture(struct menu_state *menu_st)
+{
+   test_viewer_t *v = (test_viewer_t*)menu_st->userdata;
+   gfx_thumbnail_t *thumbnail = test_thumbnail(v);
+   uint32_t hash = 0;
+#if !defined(TEST_MATERIALUI)
+   const char *path = menu_st->thumbnail_path_data->content_path;
+   thumbnail = gfx_thumbnail_has_file(&v->thumbnails.left, path)
+      ? &v->thumbnails.left : &v->thumbnails.right;
+   if (!gfx_thumbnail_has_file(thumbnail, path)) return 0;
+#endif
+   if (retro_atomic_load_acquire_int(&thumbnail->status) == GFX_THUMBNAIL_STATUS_MISSING) return UINT32_MAX;
+   if (!test_showing(v) || (native_gpu && !test_fade_ready(v)) || !thumbnail->texture
+         || retro_atomic_load_acquire_int(&thumbnail->status) != GFX_THUMBNAIL_STATUS_AVAILABLE) return 0;
+   if (native_gpu) return media_native_capture(&hash, -1) ? hash : 0;
+   return media_archive_upload_hash;
+}
+
+#include "shader_media_test.h"
+#include "win32_modal_test.h"
+#include "subtitle_media_test.h"
+#include "audio_media_test.h"
+
+#include "folder_playback_test.h"
+#include "external_settings_test.h"
+#include "media_cadence_test.h"
+#include "statusbars_test.h"
+#include "wallpaper_pick_test.h"
+#include "history_image_test.h"
+#include "mixed_navigation_test.h"
+#ifdef _WIN32
+static bool test_current_visible(struct menu_state *menu_st)
+{
+   test_viewer_t *viewer = (test_viewer_t*)menu_st->userdata;
+   if (!test_showing(viewer) || !test_thumbnail(viewer)->texture)
+   {
+      file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      fprintf(stderr, "modal image unavailable: shown=%u selection=%lu path=%s texture=%lu status=%u\n",
+            test_showing(viewer), (unsigned long)menu_st->selection_ptr,
+            menu_st->selection_ptr < list->size ? list->list[menu_st->selection_ptr].path : "none",
+            (unsigned long)test_thumbnail(viewer)->texture, test_thumbnail(viewer)->status);
+      return false;
+   }
+   return true;
+}
+#endif
+
+static bool test_current_target(struct menu_state *menu_st,
+      gfx_media_target_t *target)
+{
+   test_viewer_t *viewer = (test_viewer_t *)menu_st->userdata;
+   *target = viewer->media.controls.target;
+   return target->user && target->state;
+}
+
+#ifdef MEDIA_TEST_MUSIC
+static bool test_music_art_ready(struct menu_state *menu_st)
+{
+   test_viewer_t *v = (test_viewer_t*)menu_st->userdata;
+   gfx_thumbnail_t *t = test_thumbnail(v);
+#if !defined(TEST_MATERIALUI) && !defined(TEST_XMB)
+   /* Null video has no frame callback to publish bar visibility. */
+   if (!native_gpu)
+      v->show_thumbnail_bar = (v->flags & OZONE_FLAG_WANT_THUMBNAIL_BAR) != 0;
+#endif
+   return !test_showing(v) && t->texture && !t->music_player && !t->anim_sess;
+}
+#endif
+#include "music_media_test.h"
+
+static int test_folder_stage(void *data)
+{
+   test_viewer_t *viewer = (test_viewer_t*)data;
+   gfx_thumbnail_t *thumbnail = test_thumbnail(viewer);
+   gfx_anim_preview_t *session = (gfx_anim_preview_t*)thumbnail->anim_sess;
+   if (thumbnail->flags & GFX_THUMB_FLAG_MEDIA_ENDED) return 2;
+   if (session && session->path && thumbnail->texture)
+   {
+      if (!strncmp(path_basename(session->path), "episode10.", 10)) return 1;
+      if (!strncmp(path_basename(session->path), "episode2.", 9)) return 3;
+   }
+   return thumbnail->anim_player ? 0 : 2;
+}
+static bool test_folder_shown(void *data)
+{
+   return test_showing((test_viewer_t*)data);
+}
+static bool test_history_ready(void *data)
+{
+   return test_thumbnail((test_viewer_t*)data)->texture != 0;
+}
+static const char *test_history_image(void *data)
+{
+#if defined(TEST_MATERIALUI)
+   return ((test_viewer_t*)data)->browser_path;
+#else
+   (void)data;
+   return menu_state_get_ptr()->thumbnail_path_data->content_path;
+#endif
+}
+#if !defined(TEST_MATERIALUI) && !defined(TEST_XMB)
+/* Ozone's Images tab: a sidebar tab at depth 1 */
+static bool test_history_tab(void *data)
+{
+   test_viewer_t *v = (test_viewer_t*)data;
+   size_t i;
+   for (i = 0; i <= v->system_tab_end; i++)
+      if (v->tabs[i] == OZONE_SYSTEM_TAB_IMAGES)
+      {
+         ozone_go_to_sidebar(v, true, (uintptr_t)v);
+         ozone_sidebar_goto(v, i);
+         return true;
+      }
+   return false;
+}
+#else
+#define test_history_tab NULL
+#endif
+
+/* The row @label (@enum_idx, @type) gets the pad icon */
+#if defined(TEST_MATERIALUI)
+static bool test_pad_icon(test_viewer_t *v, enum msg_hash_enums enum_idx,
+      const char *label, unsigned type)
+{
+   struct item_file item;
+   file_list_t list;
+   materialui_node_t *node;
+   bool pad;
+   test_viewer_t *mui = (test_viewer_t*)calloc(1, sizeof(*mui));
+   (void)v;
+   (void)enum_idx;
+   if (!mui)
+      return false;
+   memset(&item, 0, sizeof(item));
+   memset(&list, 0, sizeof(list));
+   list.list     = &item;
+   list.size     = 1;
+   list.capacity = 1;
+   materialui_list_insert(mui, &list, "", "", label, 0, type);
+   node = (materialui_node_t*)item.userdata;
+   pad  =   node
+         && node->icon_type          == MUI_ICON_TYPE_INTERNAL
+         && node->icon_texture_index == MUI_TEXTURE_CONTROLS;
+   free(node);
+   free(mui);
+   return pad;
+}
+#elif defined(TEST_XMB)
+static bool test_pad_icon(test_viewer_t *v, enum msg_hash_enums enum_idx,
+      const char *label, unsigned type)
+{
+   gfx_surface_t pad;
+   uintptr_t icon;
+   test_viewer_t *xmb = (test_viewer_t*)calloc(1, sizeof(*xmb));
+   (void)v;
+   if (!xmb)
+      return false;
+   memset(&pad, 0, sizeof(pad));
+   pad.handle = (uintptr_t)&pad;
+   xmb->textures.list[XMB_TEXTURE_INPUT_SETTINGS] = &pad;
+   icon = xmb_icon_get_id(xmb, NULL, NULL, enum_idx, "", label, type,
+         false, false, 0, 0);
+   free(xmb);
+   return icon == pad.handle;
+}
+#else
+static bool test_pad_icon(test_viewer_t *v, enum msg_hash_enums enum_idx,
+      const char *label, unsigned type)
+{
+   unsigned i;
+   uintptr_t icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_LAST];
+   for (i = 0; i < OZONE_ENTRIES_ICONS_TEXTURE_LAST; i++)
+      icons_tex[i] = i + 1;
+   return ozone_entries_icon_get_texture(v, icons_tex, enum_idx, "",
+         label, type, false)
+      == icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_INPUT_SETTINGS];
+}
+#endif
+
+int main(int argc,char **argv)
+{
+   struct menu_state *menu_st;
+   test_viewer_t *viewer;
+   video_driver_state_t *video;
+   const video_poke_interface_t *old_poke;
+   static video_poke_interface_t poke;
+   file_list_t *list,*stack;
+   char *rarch_argv[6];
+   static char directory[PATH_MAX_LENGTH];
+   gfx_media_playback_state_t state;
+   int tick;
+   unsigned x,y,selection;
+   bool seeking=true;
+   const char *first_video = getenv("MEDIA_TEST_FIRST_VIDEO_US");
+   int64_t first_video_us = first_video ? strtol(first_video, NULL, 10) : 0;
+   bool folder = getenv("MEDIA_TEST_CONTINUOUS") != NULL;
+   setvbuf(stdout, NULL, _IONBF, 0);
+   if(argc!=3)return 2;
+#ifdef MEDIA_TEST_MUSIC
+   if (getenv("MEDIA_TEST_SILENT_AUDIO")) media_music_silent_sink();
+#endif
+   native_gpu=getenv("MEDIA_TEST_GPU")!=NULL;
+   config_file_set_io_default(config_file_io_filestream());rtime_init();retroarch_config_init();
+   retroarch_ctl(RARCH_CTL_STATE_FREE,NULL);frontend_driver_init_first(NULL);
+   rarch_argv[0]=(char*)"retroarch";rarch_argv[1]=getenv("MEDIA_TEST_EXTERNAL")?argv[1]:(char*)"--menu";
+   rarch_argv[2]=(char*)"--config";rarch_argv[3]=argv[2];
+   if (getenv("MEDIA_TEST_SHADER_PRESET"))
+   {
+      rarch_argv[4] = (char*)"--set-shader";
+      rarch_argv[5] = getenv("MEDIA_TEST_SHADER_PRESET");
+   }
+   if(!retroarch_main_init(getenv("MEDIA_TEST_SHADER_PRESET") ? 6 : 4,rarch_argv))return 1;
+   if (!media_native_video_driver_ready())
+   {
+      main_exit(NULL);
+      return 1;
+   }
+#ifdef _WIN32
+   if (!media_native_modal_audio_ready())
+   {
+      main_exit(NULL);
+      return 1;
+   }
+#endif
+   retroarch_menu_running();menu_st=menu_state_get_ptr();
+   CHECK("actual texture menu initialized",menu_st->driver_ctx&&!strcmp(menu_st->driver_ctx->ident,TEST_IDENT));
+   if(failures){main_exit(NULL);return 1;}
+   viewer=(test_viewer_t*)menu_st->userdata;
+#if defined(TEST_MATERIALUI)
+   /* Material UI shows this row without the pad since f21d76e5. */
+   CHECK("Port N Controls' Controllers row keeps Material UI's plain icon",!test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR,MENU_SETTING_ACTION));
+#else
+   CHECK("Port N Controls' Controllers row has the pad icon",test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR,MENU_SETTING_ACTION));
+#endif
+   CHECK("Plays As controller row has the pad icon",test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PLAYS_AS,MENU_ENUM_LABEL_INPUT_PLAYS_AS_STR,MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN));
+   video=video_state_get_ptr();old_poke=video->poke;
+   if(!native_gpu)
+   { poke.load_texture=memory_texture;poke.unload_texture=memory_unload;video->poke=&poke; }
+   if (getenv("MEDIA_TEST_ARCHIVE_IMAGES"))
+   {
+#if defined(TEST_OZONE)
+      viewer->flags &= ~OZONE_FLAG_CURSOR_IN_SIDEBAR;
+#endif
+      CHECK("ZIP image navigation", media_archive_images(menu_st, argv[1], render, test_archive_picture));
+      goto media_test_done;
+   }
+   config_get_ptr()->bools.menu_thumbnail_preview_audio = getenv("MEDIA_TEST_MODAL_MODE") != NULL
+      || getenv("MEDIA_TEST_AUDIO_TRACKS") != NULL;
+#ifdef MEDIA_TEST_MUSIC
+   if (getenv("MEDIA_TEST_MUSIC"))
+   {
+      CHECK("music visualizer uses existing menu audio", media_test_music(menu_st,
+               argv[1], render, test_current_target, &viewer->media, test_music_art_ready));
+      goto media_test_done;
+   }
+#endif
+   if (getenv("MEDIA_TEST_HISTORY_IMAGE"))
+   {
+      fill_pathname_basedir(directory, argv[2], sizeof(directory));
+      CHECK("Images entry opens in the viewer and Back returns to the list",
+            media_history_image_check(menu_st, argv[1], directory,
+               test_folder_shown, test_history_ready, test_history_image,
+               test_history_tab,
+               render, &viewer->media));
+      video->poke = old_poke;
+      main_exit(NULL);
+      printf("history image: %u failure(s)\n", failures);
+      return failures ? 1 : 0;
+   }
+   if (getenv("MEDIA_TEST_WALLPAPER_PICK"))
+   {
+      CHECK("Background browser picks the image",
+            media_wallpaper_pick_check(menu_st, argv[1],
+               test_folder_shown, render));
+      video->poke = old_poke;
+      main_exit(NULL);
+      printf("wallpaper pick: %u failure(s)\n", failures);
+      return failures ? 1 : 0;
+   }
+   if (getenv("MEDIA_TEST_EXTERNAL") || getenv("MEDIA_TEST_BROWSER_IMAGE"))
+   {
+      bool image = image_texture_get_type(argv[1]) != IMAGE_TYPE_MP4
+         && image_texture_get_type(argv[1]) != IMAGE_TYPE_WEBM;
+      bool first_frame = getenv("MEDIA_TEST_FIRST_FRAME") != NULL;
+      bool startup_core_untouched = true;
+      bool startup_readback = true;
+      unsigned startup_frames = 0, startup_nonblack = 0;
+      int startup_token = menu_driver_media_startup_token();
+      if (getenv("MEDIA_TEST_STARTUP_FAILURE"))
+      {
+         CHECK("failed media releases startup presentation",
+               media_startup_failure_check(menu_st, render));
+         video->poke = old_poke;
+         main_exit(NULL);
+         return failures ? 1 : 0;
+      }
+      if (!getenv("MEDIA_TEST_EXTERNAL"))
+         CHECK("image browser request accepted", menu_driver_media_open(argv[1]));
+      if (first_frame)
+      {
+         /* Establish the first readable loading presentation before
+          * pumping tasks that may publish the ready viewer at once. */
+         for (tick = 0; tick < 32; tick++)
+         {
+            render(menu_st);
+            if (media_native_startup_black(&startup_nonblack)) break;
+            retro_sleep(1);
+         }
+         startup_readback = tick < 32;
+         startup_frames++;
+      }
+      for (tick = 0; tick < 4000; tick++)
+      {
+         task_queue_check();
+         viewer = (test_viewer_t *)menu_st->userdata;
+         video = video_state_get_ptr();
+         if (!native_gpu && video->poke != &poke)
+         {
+            old_poke = video->poke;
+            video->poke = &poke;
+         }
+         menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(),
+               config_get_ptr(), MENU_ACTION_NOOP, cpu_features_get_time_usec());
+         startup_core_untouched = !task_content_load_pending()
+            && runloop_state_get_ptr()->current_core_type == CORE_TYPE_DUMMY
+            && startup_core_untouched;
+         render(menu_st);
+         if (test_showing(viewer) && test_thumbnail(viewer)->texture
+               && (image || viewer->media.controls.target.user)
+               && (!first_frame || test_fade_ready(viewer))) break;
+         if (first_frame)
+         {
+            startup_readback = media_native_startup_black(&startup_nonblack)
+               && startup_readback;
+            startup_frames++;
+         }
+         retro_sleep(1);
+      }
+      CHECK("opened file reaches internal fullscreen view", tick < 4000);
+      CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &viewer->media, render));
+      CHECK("fullscreen viewer title is the active filename",
+            string_is_equal(viewer->fullscreen_thumbnail_label, path_basename(argv[1])));
+      if (first_frame)
+      {
+         printf("startup presentation: frames=%u nonblack=%u readback=%u\n",
+               startup_frames, startup_nonblack, startup_readback);
+         CHECK("every loading frame can be captured", startup_readback);
+         CHECK("loading frames do not expose the browser", !startup_nonblack);
+      }
+      if (tick == 4000)
+      {
+         file_list_t *items = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+         file_list_t *frames = MENU_LIST_GET(menu_st->entries.list, 0);
+         size_t row;
+         printf("launch state: flags=%x selection=%lu shown=%u texture=%lu\n",
+               menu_st->flags, (unsigned long)menu_st->selection_ptr,
+               test_showing(viewer), (unsigned long)test_thumbnail(viewer)->texture);
+         for (row = 0; row < frames->size; row++)
+            printf("stack %lu: %s [%s]\n", (unsigned long)row,
+                  frames->list[row].path, frames->list[row].label);
+         for (row = 0; row < items->size && row < 20; row++)
+            printf("item %lu: %s type=%u\n", (unsigned long)row,
+                  items->list[row].path, items->list[row].type);
+      }
+      CHECK("external viewer never queues a content-core load", startup_core_untouched);
+      CHECK("opened file does not launch a content core",
+            runloop_state_get_ptr()->current_core_type == CORE_TYPE_DUMMY
+            && !*path_get(RARCH_PATH_CONTENT));
+      if (getenv("MEDIA_TEST_SHADER_PRESET"))
+      {
+         media_shader_check(menu_st, viewer);
+         goto media_test_done;
+      }
+#ifdef _WIN32
+      if (image && getenv("MEDIA_TEST_MODAL_MODE"))
+      {
+         CHECK("image remains visible through native resize and restore",
+               native_gpu && media_native_modal_image(menu_st, test_current_visible));
+         goto media_test_done;
+      }
+      if (image && native_gpu)
+      {
+         unsigned resize_tick;
+         ui_companion_driver_init_first(false, false, false);
+         ShowWindowAsync(win32_get_window(), SW_MAXIMIZE);
+         for (resize_tick = 0; resize_tick < 30; resize_tick++)
+         {
+            media_modal_normal_tick();
+            retro_sleep(1);
+         }
+         CHECK("maximizing retains image viewer",
+               IsZoomed(win32_get_window()) && test_showing(viewer));
+         ShowWindowAsync(win32_get_window(), SW_RESTORE);
+         for (resize_tick = 0; resize_tick < 30; resize_tick++)
+         {
+            media_modal_normal_tick();
+            retro_sleep(1);
+         }
+         CHECK("restoring retains image viewer",
+               !IsZoomed(win32_get_window()) && test_showing(viewer));
+      }
+#endif
+      if (image && getenv("MEDIA_TEST_STARTUP_WHEEL"))
+      {
+         CHECK("wheel navigation after image startup", media_startup_wheel_check(
+               menu_st, test_folder_shown, test_history_image, render));
+         goto media_test_done;
+      }
+      if (image)
+      {
+         menu_ctx_pointer_t point;
+         memset(&point, 0, sizeof(point));
+         point.x = 100;
+         point.y = -20;
+         point.gesture = MENU_INPUT_GESTURE_TAP;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point);
+         CHECK("non-client release retains image viewer", test_showing(viewer));
+      }
+      if (image)
+      {
+         menu_ctx_pointer_t point;
+         unsigned dims = menu_st->driver_ctx->set_texture
+            ? disp_get_ptr()->framebuf_dims : video_driver_get_ui_dims();
+         memset(&point, 0, sizeof(point));
+         point.x = VIDEO_SCALE_W(dims) + 4;
+         point.y = VIDEO_SCALE_H(dims) / 2;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_DOWN, &point);
+         point.x = VIDEO_SCALE_W(dims) / 2;
+         point.gesture = MENU_INPUT_GESTURE_TAP;
+         menu_driver_ctl(RARCH_MENU_CTL_POINTER_UP, &point);
+         CHECK("non-client resize press cannot become an image-dismiss tap", test_showing(viewer));
+      }
+#ifdef TEST_MATERIALUI
+      if (image && native_gpu && !config_get_ptr()->bools.video_threaded)
+      {
+         gfx_media_controls_t *controls = &viewer->media.controls;
+         if (controls->target.image && controls->layout.button_count)
+         {
+            gfx_media_rect_t button = controls->layout.buttons[0];
+            menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+            menu_st->input_state.pointer.flags = 0;
+            render(menu_st);
+            materialui_pointer_down(viewer, button.x + button.w / 2,
+                  button.y + button.h / 2, 0, NULL, NULL, 0);
+            CHECK("image toolbar captures a press", controls->held);
+            materialui_pointer_up(viewer, button.x, controls->layout.panel.y - 10,
+                  0, MENU_INPUT_GESTURE_SWIPE_UP, NULL, NULL, 0);
+            CHECK("dragging off the image toolbar keeps the picture open",
+                  test_showing(viewer) && !controls->held);
+            materialui_pointer_down(viewer, controls->layout.panel.x + 1,
+                  button.y + button.h / 2, 0, NULL, NULL, 0);
+            CHECK("toolbar padding is outside the Shaders button",
+                  controls->held && controls->press_target < 0);
+            materialui_pointer_up(viewer, button.x, controls->layout.panel.y - 10,
+                  0, MENU_INPUT_GESTURE_SWIPE_UP, NULL, NULL, 0);
+            CHECK("dragging off toolbar padding keeps the picture open",
+                  test_showing(viewer) && !controls->held);
+            {
+               bool (*shaders)(void *) = controls->target.shaders;
+               unsigned bx = button.x + button.w / 2;
+               unsigned by = button.y + button.h / 2;
+               controls->target.shaders = test_shader_tap;
+               materialui_pointer_down(viewer, bx, controls->layout.panel.y - 10,
+                     0, NULL, NULL, 0);
+               materialui_pointer_up(viewer, bx, by, 0, MENU_INPUT_GESTURE_SWIPE_DOWN,
+                     NULL, NULL, 0);
+               CHECK("dragging a picture onto the toolbar leaves Shaders closed",
+                     !test_shader_taps && test_showing(viewer));
+               materialui_pointer_down(viewer, bx, by, 0, NULL, NULL, 0);
+               materialui_pointer_up(viewer, bx, by, 0, MENU_INPUT_GESTURE_NONE,
+                     NULL, NULL, 0);
+               CHECK("dragging away and back cannot activate the toolbar",
+                     !test_shader_taps && test_showing(viewer));
+               materialui_pointer_down(viewer, bx, by, 0, NULL, NULL, 0);
+               test_release(viewer, bx, by);
+               CHECK("the next toolbar tap activates Shaders once", test_shader_taps == 1);
+               controls->target.shaders = shaders;
+            }
+            materialui_pointer_down(viewer, button.x, controls->layout.panel.y - 10,
+                  0, NULL, NULL, 0);
+            test_release(viewer, button.x, controls->layout.panel.y - 10);
+            CHECK("a picture tap after a toolbar drag closes the viewer",
+                  !test_showing(viewer));
+            test_action(viewer, MENU_ACTION_OK);
+            render(menu_st);
+         }
+      }
+#endif
+      if (image)
+         CHECK("image confirmation remains in internal view",
+               test_action(viewer, MENU_ACTION_OK) == MENU_ACTION_NOOP
+               && test_showing(viewer));
+#ifdef _WIN32
+      if (getenv("MEDIA_TEST_MODAL_MODE"))
+      {
+         CHECK(getenv("MEDIA_TEST_MODAL_AUDIO_ONLY")
+            ? "movie audio continues inside the native modal loop without capture"
+            : "movie pixels and audio continue inside the native modal loop",
+               native_gpu && media_native_modal_playback(menu_st, test_current_target));
+         goto media_test_done;
+      }
+#endif
+      if (getenv("MEDIA_TEST_EXTERNAL_SETTINGS"))
+         CHECK("external media survives settings, keeps preview pixels and returns to viewer",
+               media_external_settings_check(menu_st, viewer));
+      CHECK("Back closes internal view", test_action(viewer, MENU_ACTION_CANCEL)
+            == MENU_ACTION_NOOP && !test_showing(viewer));
+#ifdef TEST_MATERIALUI
+      if (native_gpu && !config_get_ptr()->bools.video_threaded
+            && (viewer->flags & MUI_FLAG_IS_FILE_LIST))
+      {
+         void *session = viewer->browser_thumbnail.anim_sess;
+         bool wide_preview = first_frame && VIDEO_SCALE_W(viewer->last_dims) == 1280
+               && VIDEO_SCALE_H(viewer->last_dims) == 720
+               && viewer->icon_size && viewer->icon_size <= 80;
+         config_get_ptr()->uints.gfx_thumbnails = image ? 0 : 3;
+         config_get_ptr()->uints.menu_left_thumbnails = image ? 2 : 0;
+         /* The previous frame had the selected file above the viewport. */
+         viewer->first_onscreen_entry = viewer->last_onscreen_entry =
+               menu_st->selection_ptr + 1;
+         test_row_thumbnail = NULL;
+         render(menu_st);
+         CHECK("selected row draws the open media after Back",
+               test_row_thumbnail == &viewer->browser_thumbnail
+               && test_row_thumbnail->texture && !viewer->browser_suspended
+               && (image || (session && session == test_row_thumbnail->anim_sess)));
+         if (wide_preview)
+         {
+            unsigned right = VIDEO_SCALE_W(viewer->last_dims)
+               - VIDEO_SCALE_W(viewer->nav_bar_layout_dims);
+            unsigned y = VIDEO_SCALE_H(viewer->last_dims) / 2;
+            CHECK("wide preview uses the space beside the list",
+                  test_preview_width > right / 3 && test_preview_width < right / 2);
+            {
+               unsigned dims = viewer->last_dims;
+               menu_input_pointer_t saved = menu_st->input_state.pointer;
+               menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+               menu_st->input_state.pointer.pos = VIDEO_POS_PACK(right * 4 / 5, y);
+               menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+               materialui_pointer_down(viewer, right * 4 / 5, y, 0, NULL, NULL, 0);
+               materialui_render(viewer, VIDEO_SCALE_PACK(720, 1280), false);
+               materialui_render(viewer, dims, false);
+               menu_st->input_state.pointer = saved;
+               test_release(viewer, right * 4 / 5, y);
+               CHECK("rotating during a preview press leaves the browser open",
+                     !test_showing(viewer));
+               if (test_showing(viewer))
+                  test_action(viewer, MENU_ACTION_CANCEL);
+               render(menu_st);
+            }
+            {
+               menu_input_pointer_t saved = menu_st->input_state.pointer;
+               menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+               menu_st->input_state.pointer.pos = VIDEO_POS_PACK(right * 4 / 5, y);
+               menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+               materialui_pointer_down(viewer, right * 4 / 5, y, 0, NULL, NULL, 0);
+               config_get_ptr()->uints.gfx_thumbnails = 0;
+               config_get_ptr()->uints.menu_left_thumbnails = 0;
+               render(menu_st);
+               CHECK("disabling thumbnails hides the held preview", !viewer->browser_preview);
+               config_get_ptr()->uints.gfx_thumbnails = image ? 0 : 3;
+               config_get_ptr()->uints.menu_left_thumbnails = image ? 2 : 0;
+               render(menu_st);
+               menu_st->input_state.pointer = saved;
+               test_release(viewer, right * 4 / 5, y);
+               CHECK("a restored preview needs a fresh tap",
+                     viewer->browser_preview && !test_showing(viewer));
+               if (test_showing(viewer))
+                  test_action(viewer, MENU_ACTION_CANCEL);
+               render(menu_st);
+               menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+               menu_st->input_state.pointer.pos = VIDEO_POS_PACK(right / 4, y);
+               menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+               materialui_pointer_down(viewer, right / 4, y, 0, NULL, NULL, 0);
+               config_get_ptr()->uints.gfx_thumbnails = 0;
+               config_get_ptr()->uints.menu_left_thumbnails = 0;
+               render(menu_st);
+               CHECK("removing the preview cancels a held file list press",
+                     viewer->pointer_press_cancelled
+                     && !(viewer->flags & MUI_FLAG_TOUCH_FEEDBACK_UPDATE_SELECTION));
+               menu_st->input_state.pointer = saved;
+               materialui_pointer_up(viewer, right / 4, y, 0,
+                     MENU_INPUT_GESTURE_NONE, NULL, NULL, 0);
+               config_get_ptr()->uints.gfx_thumbnails = image ? 0 : 3;
+               config_get_ptr()->uints.menu_left_thumbnails = image ? 2 : 0;
+               render(menu_st);
+            }
+            materialui_pointer_down(viewer, right * 4 / 5, y, 0, NULL, NULL, 0);
+            test_action(viewer, MENU_ACTION_OK);
+            CHECK("gamepad confirm opens the viewer during a preview press",
+                  test_showing(viewer));
+            CHECK("viewer header hides browser search",
+                  !materialui_header_has_search(viewer));
+            test_release(viewer, right * 4 / 5, y);
+            CHECK("the old preview release preserves the gamepad viewer",
+                  test_showing(viewer));
+            if (test_showing(viewer))
+               test_action(viewer, MENU_ACTION_CANCEL);
+            render(menu_st);
+            CHECK("closing the viewer restores browser search",
+                  materialui_header_has_search(viewer));
+            materialui_pointer_down(viewer, right / 4, y, 0, NULL, NULL, 0);
+            test_action(viewer, MENU_ACTION_OK);
+            CHECK("gamepad confirm opens the viewer during a list press",
+                  test_showing(viewer));
+            test_release(viewer, right / 4, y);
+            CHECK("the old list release preserves the gamepad viewer",
+                  test_showing(viewer));
+            if (test_showing(viewer))
+               test_action(viewer, MENU_ACTION_CANCEL);
+            render(menu_st);
+            /* A cancelled press may never deliver its release. */
+            materialui_pointer_down(viewer, right * 4 / 5, y, 0, NULL, NULL, 0);
+            materialui_cancel_pointer_press(viewer);
+            materialui_pointer_down(viewer, right * 4 / 5, y, 0, NULL, NULL, 0);
+            test_release(viewer, right * 4 / 5, y);
+            CHECK("tapping the preview opens the selected file", test_showing(viewer));
+            render(menu_st);
+            {
+               unsigned x = viewer->icon_size / 2;
+               unsigned top = viewer->sys_bar_height + viewer->icon_size / 2;
+               menu_input_pointer_t saved = viewer->pointer;
+               materialui_pointer_down(viewer, x, top, 0, NULL, NULL, 0);
+               viewer->pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+               viewer->pointer.pos = VIDEO_POS_PACK(x + 1, top);
+               CHECK("viewer header feedback follows the new press origin",
+                     materialui_pointer_target(viewer) == VIDEO_POS_PACK(x, top));
+               viewer->pointer = saved;
+            }
+            test_action(viewer, MENU_ACTION_CANCEL);
+            render(menu_st);
+            CHECK("gamepad Back closes the viewer during a press",
+                  !test_showing(viewer));
+            {
+               menu_input_pointer_t saved = menu_st->input_state.pointer;
+               float before = viewer->scroll_y;
+               menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+               menu_st->input_state.pointer.flags |= MENU_INP_PTR_FLG_PRESSED
+                     | MENU_INP_PTR_FLG_DRAGGED;
+               menu_st->input_state.pointer.pos = VIDEO_POS_PACK(right / 4, y + 100);
+               menu_st->input_state.pointer.y_accel = 8.0f;
+               render(menu_st);
+               CHECK("a cancelled viewer drag leaves the browser stationary",
+                     viewer->scroll_y == before);
+               CHECK("a cancelled drag cannot light up the browser scrollbar",
+                     !(viewer->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+                     && (menu_st->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED));
+               menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+               render(menu_st);
+               CHECK("a cancelled press cannot highlight browser controls",
+                     !(viewer->pointer.flags & MENU_INP_PTR_FLG_PRESSED)
+                     && (menu_st->input_state.pointer.flags & MENU_INP_PTR_FLG_PRESSED));
+               menu_st->input_state.pointer = saved;
+            }
+            test_release(viewer, right * 4 / 5, y);
+            CHECK("releasing the viewer press cannot reopen the preview",
+                  !test_showing(viewer));
+            if (test_showing(viewer))
+               test_action(viewer, MENU_ACTION_CANCEL);
+         }
+         config_get_ptr()->uints.gfx_thumbnails = 0;
+         config_get_ptr()->uints.menu_left_thumbnails = 0;
+         test_row_thumbnail = NULL;
+         render(menu_st);
+         CHECK("disabled previews leave the file icon in place",
+               !viewer->browser_pane_width && !test_row_thumbnail
+               && (image || viewer->browser_suspended));
+         if (wide_preview)
+         {
+            unsigned right = VIDEO_SCALE_W(viewer->last_dims)
+                  - VIDEO_SCALE_W(viewer->nav_bar_layout_dims);
+            float fade = gfx_thumb_get_ptr()->fade_duration;
+            gfx_thumbnail_reset(&viewer->browser_thumbnail);
+            config_get_ptr()->uints.gfx_thumbnails = 3;
+            render(menu_st);
+            CHECK("new preview is waiting for its stream delay",
+                  viewer->browser_pane_width && viewer->browser_preview
+                  && viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+            gfx_thumbnail_set_fade_duration(0.0f);
+            test_release(viewer, right - 1, VIDEO_SCALE_H(viewer->last_dims) / 2);
+            CHECK("tapping a pending preview opens it immediately",
+                  test_showing(viewer)
+                  && viewer->browser_thumbnail.status != GFX_THUMBNAIL_STATUS_UNKNOWN);
+            CHECK("disabled fades show the viewer immediately", test_fade_ready(viewer));
+            test_action(viewer, MENU_ACTION_CANCEL);
+            CHECK("immediate Back clears the viewer without a fade",
+                  !test_showing(viewer) && viewer->fullscreen_thumbnail_alpha == 0.0f);
+            render(menu_st);
+            materialui_pointer_down(viewer, right - 1, VIDEO_SCALE_H(viewer->last_dims) / 2,
+                  0, NULL, NULL, 0);
+            CHECK("preview press is live before the replacement list",
+                  viewer->pointer_press_in_preview && !viewer->pointer_press_cancelled);
+            materialui_populate_entries(viewer, viewer->browser_directory,
+                  MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY);
+            menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+            menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+            render(menu_st);
+            menu_st->input_state.pointer.flags = 0;
+            CHECK("replacement list has a visible preview", viewer->browser_preview);
+            test_release(viewer, right - 1, VIDEO_SCALE_H(viewer->last_dims) / 2);
+            CHECK("replacement list cannot inherit the old preview tap",
+                  !test_showing(viewer));
+            materialui_pointer_down(viewer, right - 1, VIDEO_SCALE_H(viewer->last_dims) / 2,
+                  0, NULL, NULL, 0);
+            test_release(viewer, right - 1, VIDEO_SCALE_H(viewer->last_dims) / 2);
+            CHECK("replacement list accepts a fresh preview tap", test_showing(viewer));
+            test_action(viewer, MENU_ACTION_CANCEL);
+            gfx_thumbnail_set_fade_duration(fade);
+         }
+      }
+#endif
+#ifdef TEST_OZONE
+      if (!image && native_gpu && !config_get_ptr()->bools.video_threaded
+            && (viewer->flags & OZONE_FLAG_WANT_THUMBNAIL_BAR))
+      {
+         void *session = test_thumbnail(viewer)->anim_sess;
+         test_bar_session = NULL;
+         render(menu_st);
+         CHECK("Back draws the running movie in the thumbnail bar",
+               session && test_bar_session == session);
+      }
+#endif
+      CHECK("cancellation and stale startup acknowledgements stay isolated",
+            media_startup_cancellation_check(menu_st, argv[1], startup_token));
+      video->poke=old_poke;
+      main_exit(NULL);
+      printf("external media: %u failure(s)\n", failures);
+      return failures ? 1 : 0;
+   }
+   list=MENU_LIST_GET_SELECTION(menu_st->entries.list,0);stack=MENU_LIST_GET(menu_st->entries.list,0);
+   file_list_clear(list);file_list_clear(stack);fill_pathname_basedir(directory,argv[1],sizeof(directory));
+   CHECK("file-browser directory installed",menu_entries_append(stack,directory,MENU_ENUM_LABEL_FAVORITES_STR,MENU_ENUM_LABEL_FAVORITES,FILE_TYPE_DIRECTORY,0,0,NULL));
+   if (folder)
+      CHECK("folder movies installed", media_folder_install(menu_st, list, directory, argv[1]));
+   else
+   {
+      CHECK("movie entry installed",file_list_append(list,path_basename(argv[1]),"",FILE_TYPE_MOVIE,0,0));
+      menu_st->driver_ctx->list_insert(viewer,list,path_basename(argv[1]),directory,"",0,FILE_TYPE_MOVIE);
+   }
+   menu_st->selection_ptr=folder ? 1 : 0;menu_st->current_time_us=native_gpu?cpu_features_get_time_usec():1000000;
+   test_keyboard_wheel(menu_st);
+   test_prepare(viewer);
+   config_get_ptr()->uints.gfx_thumbnails=0;
+   config_get_ptr()->uints.menu_left_thumbnails=0;
+#if defined(TEST_MATERIALUI)
+   viewer->browser_thumbnails_enabled = false;
+   materialui_browser_update(viewer,menu_st,false);
+   CHECK("browser thumbnail resolves in default list view",*viewer->browser_path);
+   CHECK("disabled previews defer the movie request",
+         viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+   /* Simulate scrolling the selected movie above the viewport. */
+   viewer->first_onscreen_entry = viewer->last_onscreen_entry =
+         menu_st->selection_ptr + 1;
+   viewer->browser_thumbnails_enabled = true;
+   materialui_browser_update(viewer, menu_st, false);
+   CHECK("offscreen previews defer the movie request",
+         viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+   viewer->browser_thumbnails_enabled = false;
+   CHECK("offscreen movie ignores OK, Select and Start",
+         test_action(viewer, MENU_ACTION_OK) == MENU_ACTION_NOOP && !test_showing(viewer)
+         && test_action(viewer, MENU_ACTION_SELECT) == MENU_ACTION_NOOP && !test_showing(viewer)
+         && test_action(viewer, MENU_ACTION_START) == MENU_ACTION_NOOP && !test_showing(viewer));
+   {
+      bool single_click = config_get_ptr()->bools.input_menu_singleclick_playlists;
+      float fade = gfx_thumb_get_ptr()->fade_duration;
+      config_get_ptr()->bools.input_menu_singleclick_playlists = true;
+      viewer->flags &= ~MUI_FLAG_IS_FILE_LIST;
+      viewer->flags |= MUI_FLAG_IS_PLAYLIST;
+      CHECK("ignored playlist selection leaves navigation available",
+            test_action(viewer, MENU_ACTION_SELECT) == MENU_ACTION_NOOP
+            && !viewer->transition_alpha_lock && !viewer->draw_entry_hold_until);
+      viewer->first_onscreen_entry = 0;
+      CHECK("Down after ignored activation reaches the playlist",
+            test_action(viewer, MENU_ACTION_DOWN) == MENU_ACTION_DOWN);
+      gfx_thumbnail_set_fade_duration(0.0f);
+      test_action(viewer, MENU_ACTION_SELECT);
+      materialui_colors_set_transition_alpha(viewer);
+      materialui_colors_reset_transition_alpha(viewer);
+      CHECK("single-click launch hides the playlist", viewer->transition_alpha == 0.0f);
+      {
+         retro_time_t deadline = viewer->draw_entry_hold_until;
+         menu_st->current_time_us += 10000;
+         CHECK("repeated Select leaves the original launch deadline intact",
+               test_action(viewer, MENU_ACTION_SELECT) == MENU_ACTION_NOOP
+               && viewer->draw_entry_hold_until == deadline);
+         CHECK("repeated OK cannot activate a hidden entry",
+               test_action(viewer, MENU_ACTION_OK) == MENU_ACTION_NOOP
+               && viewer->draw_entry_hold_until == deadline);
+         menu_st->current_time_us -= 10000;
+      }
+      if (folder)
+      {
+         materialui_node_t *row = (materialui_node_t*)list->list[0].userdata;
+         materialui_node_t saved = *row;
+         unsigned dims = viewer->last_dims;
+         unsigned x = 640;
+         unsigned y = disp_get_ptr()->header_height + 10;
+         viewer->last_dims = VIDEO_SCALE_PACK(1280, 720);
+         row->x = x - 5;
+         row->y = viewer->scroll_y;
+         row->entry_width = 20;
+         row->entry_height = 30;
+         materialui_pointer_up(viewer, x, y, 0, MENU_INPUT_GESTURE_SHORT_PRESS,
+               NULL, NULL, 0);
+         CHECK("short press cannot select a hidden playlist row",
+               menu_st->selection_ptr == 1);
+         menu_st->selection_ptr = 1;
+         materialui_pointer_down(viewer, x, y, 0, NULL, NULL, 0);
+         test_action(viewer, MENU_ACTION_DOWN);
+         materialui_pointer_up(viewer, x, y, 0, MENU_INPUT_GESTURE_SHORT_PRESS,
+               NULL, NULL, 0);
+         CHECK("press begun during launch stays ignored after the list returns",
+               menu_st->selection_ptr == 1);
+         menu_st->selection_ptr = 1;
+         materialui_pointer_down(viewer, x, y, 0, NULL, NULL, 0);
+         materialui_pointer_up(viewer, x, y, 0, MENU_INPUT_GESTURE_SHORT_PRESS,
+               NULL, NULL, 0);
+         CHECK("visible playlist row accepts the same press",
+               menu_st->selection_ptr == 0);
+         menu_st->selection_ptr = 1;
+         viewer->last_dims = dims;
+         *row = saved;
+      }
+      else
+         test_action(viewer, MENU_ACTION_DOWN);
+      CHECK("interrupted launch restores the playlist with fades disabled",
+            viewer->transition_alpha == 1.0f && !viewer->transition_alpha_lock
+            && !viewer->draw_entry_hold_until);
+      test_action(viewer, MENU_ACTION_SELECT);
+      CHECK("alphabet jump interrupts launch before moving",
+            test_action(viewer, MENU_ACTION_SCROLL_DOWN) == MENU_ACTION_NOOP
+            && !viewer->transition_alpha_lock && !viewer->draw_entry_hold_until);
+      CHECK("next alphabet jump reaches the playlist",
+            test_action(viewer, MENU_ACTION_SCROLL_DOWN) == MENU_ACTION_SCROLL_DOWN);
+      test_action(viewer, MENU_ACTION_SELECT);
+      CHECK("wheel hands a pending launch to directional navigation",
+            !materialui_wheel_scroll(viewer, 1)
+            && test_action(viewer, MENU_ACTION_DOWN) == MENU_ACTION_NOOP
+            && !viewer->transition_alpha_lock);
+      {
+         size_t selection = menu_st->selection_ptr;
+         test_action(viewer, MENU_ACTION_SELECT);
+         CHECK("random navigation interrupts launch without moving",
+               test_action(viewer, MENU_ACTION_SCAN) == MENU_ACTION_NOOP
+               && menu_st->selection_ptr == selection
+               && !viewer->transition_alpha_lock && !viewer->draw_entry_hold_until);
+      }
+      gfx_thumbnail_set_fade_duration(fade);
+      test_action(viewer, MENU_ACTION_SELECT);
+      materialui_colors_set_transition_alpha(viewer);
+      materialui_colors_reset_transition_alpha(viewer);
+      {
+         unsigned dims = viewer->last_dims;
+         viewer->last_dims = VIDEO_SCALE_PACK(1280, 720);
+         materialui_pointer_down(viewer, 640, disp_get_ptr()->header_height + 10,
+               0, NULL, NULL, 0);
+         CHECK("launch press waits for release", viewer->ignore_launch_press);
+         viewer->last_dims = dims;
+      }
+      materialui_toggle(viewer, false);
+      CHECK("leaving the menu clears the launch hold",
+            viewer->transition_alpha == 1.0f && !viewer->transition_alpha_lock
+            && !viewer->draw_entry_hold_until);
+      materialui_toggle(viewer, true);
+      CHECK("reopening discards a launch press released outside the menu",
+            !viewer->ignore_launch_press);
+      {
+         materialui_scrollbar_t bar = viewer->scrollbar;
+         unsigned dims = VIDEO_SCALE_PACK(1280, 720);
+         unsigned old_dims = viewer->last_dims;
+         float scroll = viewer->scroll_y;
+         unsigned grab_y;
+         unsigned header = disp_get_ptr()->header_height;
+         float height = viewer->content_height;
+         float step = viewer->dip_base_unit_size;
+         bool active = (viewer->flags & MUI_FLAG_SCROLLBAR_ACTIVE) != 0;
+         unsigned margin = viewer->margin;
+         int edge;
+         viewer->margin = 12;
+         viewer->dip_base_unit_size = 108.0f;
+         viewer->last_dims = dims;
+         for (edge = -1; edge <= 1; edge++)
+         {
+            float expected;
+            viewer->content_height = 1800.0f;
+            materialui_scrollbar_init(viewer, dims, header);
+            viewer->scroll_y = 400.0f;
+            materialui_update_scrollbar(viewer, dims, header, 0);
+            grab_y = viewer->scrollbar.y + (edge < 0 ? -12 : edge > 0
+                  ? (int)viewer->scrollbar.height + 12 : (int)viewer->scrollbar.height / 2);
+            materialui_pointer_down(viewer, viewer->scrollbar.x, grab_y, 0, NULL, NULL, 0);
+            CHECK("press grabs the scrollbar", viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED);
+            viewer->content_height = 2400.0f;
+            materialui_scrollbar_init(viewer, dims, header);
+            CHECK("scrollbar keeps the drag when row heights change",
+                  viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED);
+            viewer->scroll_y = viewer->pointer_start_scroll_y;
+            materialui_update_scrollbar(viewer, dims, header, 0);
+            expected = viewer->scrollbar.y + (edge < 0 ? -12.0f : edge > 0
+                  ? viewer->scrollbar.height + 12.0f : 0.5f * viewer->scrollbar.height);
+            CHECK("resized thumb preserves the grab point including touch margins",
+                  materialui_abs_float(expected - (float)grab_y) <= 1.0f);
+            if (edge == 0)
+            {
+               /* Simulate a lost release followed by a fresh list press. */
+               materialui_pointer_down(viewer, 320, header + 20, 0, NULL, NULL, 0);
+               CHECK("new press after a lost release restores thumbnail timing",
+                     !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+                     && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+            }
+            else if (edge < 0)
+            {
+               materialui_environ(MENU_ENVIRON_ENABLE_SCREENSAVER, NULL, viewer);
+               materialui_environ(MENU_ENVIRON_DISABLE_SCREENSAVER, NULL, viewer);
+               CHECK("screensaver wake drops the scrollbar grab and restores thumbnail timing",
+                     !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+                     && viewer->pointer_press_cancelled
+                     && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+               materialui_pointer_up(viewer, 0, 0, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+            }
+         }
+         viewer->margin = margin;
+         viewer->scroll_y = scroll;
+         viewer->last_dims = old_dims;
+         viewer->content_height = 0.0f;
+         materialui_scrollbar_init(viewer, dims, header);
+         CHECK("disappearing scrollbar restores thumbnail timing",
+               gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+         materialui_pointer_up(viewer, 0, 0, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+         CHECK("release clears the old scrollbar drag",
+               !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED));
+         viewer->scrollbar = bar;
+         viewer->content_height = height;
+         viewer->dip_base_unit_size = step;
+         if (active)
+            viewer->flags |= MUI_FLAG_SCROLLBAR_ACTIVE;
+      }
+      viewer->flags |= MUI_FLAG_SCROLLBAR_DRAGGED;
+      gfx_thumbnail_set_stream_delay(MUI_THUMBNAIL_STREAM_DELAY_SCROLLBAR_DRAG);
+      materialui_toggle(viewer, false);
+      materialui_toggle(viewer, true);
+      CHECK("reopening ends scrollbar drag and restores thumbnail timing",
+            !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+            && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+      {
+         float scroll = viewer->scroll_y;
+         viewer->scroll_y = 32.0f;
+         menu_st->input_state.pointer.y_accel = 6.0f;
+         materialui_toggle(viewer, false);
+         materialui_toggle(viewer, true);
+         CHECK("closing stops swipe momentum without losing list position",
+               menu_st->input_state.pointer.y_accel == 0.0f
+               && viewer->scroll_y == 32.0f);
+         {
+            uint16_t flags = menu_st->input_state.pointer.flags;
+            float height = viewer->content_height;
+            float step = viewer->dip_base_unit_size;
+            viewer->content_height = VIDEO_SCALE_H(viewer->last_dims) + 256.0f;
+            viewer->dip_base_unit_size = 64.0f;
+            menu_st->input_state.pointer.flags |= MENU_INP_PTR_FLG_PRESSED;
+            CHECK("wheel keeps the pressed row under the pointer before dragging",
+                  materialui_wheel_scroll(viewer, 1)
+                  && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE));
+            menu_st->input_state.pointer.flags |= MENU_INP_PTR_FLG_DRAGGED;
+            CHECK("wheel cannot start an animation during a list drag",
+                  materialui_wheel_scroll(viewer, 1)
+                  && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE));
+            viewer->flags |= MUI_FLAG_SCROLLBAR_DRAGGED;
+            gfx_thumbnail_set_stream_delay(MUI_THUMBNAIL_STREAM_DELAY_SCROLLBAR_DRAG);
+            CHECK("wheel leaves a held scrollbar in control",
+                  materialui_wheel_scroll(viewer, 1)
+                  && (viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+                  && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE));
+            menu_st->input_state.pointer.flags = flags;
+            CHECK("first wheel notch after release scrolls one step",
+                  materialui_wheel_scroll(viewer, 1)
+                  && (viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+                  && viewer->scroll_target == 96.0f);
+            CHECK("wheel recovers thumbnail timing after a missed scrollbar release",
+                  !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+                  && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+            CHECK("rapid wheel notches accumulate from the pending target",
+                  materialui_wheel_scroll(viewer, 1) && viewer->scroll_target == 160.0f);
+            CHECK("wheel reversal starts at the visible position",
+                  materialui_wheel_scroll(viewer, -1) && viewer->scroll_target == 0.0f);
+            materialui_kill_scroll_animation(viewer, menu_st);
+            viewer->scroll_y = -24.0f;
+            CHECK("wheel moves a full step inward from top overscroll",
+                  materialui_wheel_scroll(viewer, 1) && viewer->scroll_target == 64.0f);
+            materialui_kill_scroll_animation(viewer, menu_st);
+            {
+               float limit = materialui_get_scroll_y_max(viewer,
+                     VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+               size_t selection = menu_st->selection_ptr;
+               unsigned caption;
+               unsigned saved_nav = viewer->nav_bar_layout_dims;
+               unsigned saved_status = viewer->status_bar.height;
+               viewer->nav_bar_layout_dims = VIDEO_SCALE_PACK(0, 24);
+               viewer->status_bar.height = 12;
+               CHECK("narrow placeholder fits the icon without a clipped caption",
+                     materialui_missing_thumbnail_size(12, 80, 48, 16, 64, &caption) == 12
+                     && !caption);
+               CHECK("short placeholder uses the available height",
+                     materialui_missing_thumbnail_size(96, 15, 48, 16, 64, &caption) == 15
+                     && !caption);
+               CHECK("placeholder reserves a caption and gap when both fit",
+                     materialui_missing_thumbnail_size(96, 40, 48, 16, 64, &caption) == 16
+                     && caption == 24);
+               CHECK("landscape borders disappear when the bars fill the window",
+                     !materialui_body_height(viewer, 16, 32)
+                     && !materialui_body_height(viewer, 56, 32)
+                     && !materialui_get_overscroll_max(viewer, 56, 32));
+               CHECK("landscape borders include the status bar but the list excludes it",
+                     materialui_body_height(viewer, 68, 32) == 12
+                     && !materialui_list_view_height(viewer, 68, 32)
+                     && materialui_list_view_height(viewer, 69, 32) == 1);
+               viewer->nav_bar_layout_dims = saved_nav;
+               viewer->status_bar.height = saved_status;
+               CHECK("a window shorter than its header has no negative list height",
+                     materialui_list_view_height(viewer, 16, 32) == 0.0f
+                     && materialui_get_scroll_y_max(viewer, 16, 32) == viewer->content_height);
+               CHECK("a list that fits after resize has no scroll range",
+                     materialui_get_scroll_y_max(viewer, 65535, 0) == 0.0f);
+               viewer->scroll_y = 0.0f;
+               CHECK("outward wheel at the top leaves the list at rest",
+                     materialui_wheel_scroll(viewer, -1)
+                     && viewer->scroll_y == 0.0f
+                     && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+                     && menu_st->selection_ptr == selection);
+               CHECK("reversal before the first frame cancels pending wheel travel",
+                     materialui_wheel_scroll(viewer, 1)
+                     && (viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+                     && materialui_wheel_scroll(viewer, -1)
+                     && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+                     && viewer->scroll_y == 0.0f);
+               viewer->scroll_y = limit;
+               CHECK("outward wheel at the bottom leaves the list at rest",
+                     materialui_wheel_scroll(viewer, 1)
+                     && viewer->scroll_y == limit
+                     && !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+                     && menu_st->selection_ptr == selection);
+               menu_st->input_state.pointer.y_accel = 6.0f;
+               CHECK("outward wheel at the bottom stops swipe momentum",
+                     materialui_wheel_scroll(viewer, 1)
+                     && menu_st->input_state.pointer.y_accel == 0.0f);
+               viewer->scroll_y = limit + 24.0f;
+               CHECK("wheel moves a full step inward from bottom overscroll",
+                     materialui_wheel_scroll(viewer, -1)
+                     && viewer->scroll_target == limit - 64.0f);
+            }
+            materialui_kill_scroll_animation(viewer, menu_st);
+            viewer->scroll_y = 32.0f;
+            {
+               float start = viewer->pointer_start_scroll_y;
+               viewer->pointer_start_scroll_y = viewer->scroll_y;
+               menu_st->input_state.pointer.flags |= MENU_INP_PTR_FLG_PRESSED;
+               materialui_restore_scroll_anchor(viewer, 112.0f,
+                     VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+               CHECK("row growth before dragging preserves the press origin",
+                     viewer->pointer_start_scroll_y == 112.0f);
+               viewer->scroll_y += 12.0f;
+               menu_st->input_state.pointer.flags |= MENU_INP_PTR_FLG_DRAGGED;
+               materialui_restore_scroll_anchor(viewer, 84.0f,
+                     VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+               CHECK("shorter rows preserve the finger displacement during a drag",
+                     viewer->scroll_y - viewer->pointer_start_scroll_y == 12.0f);
+               menu_st->input_state.pointer.flags = flags;
+               materialui_restore_scroll_anchor(viewer, 32.0f,
+                     VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+               CHECK("layout after release leaves the press origin alone",
+                     viewer->pointer_start_scroll_y == 72.0f);
+               viewer->pointer_start_scroll_y = start;
+            }
+            materialui_wheel_scroll(viewer, 1);
+            materialui_restore_scroll_anchor(viewer, 112.0f,
+                  VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+            CHECK("taller rows preserve remaining wheel travel",
+                  viewer->scroll_y == 112.0f && viewer->scroll_target == 176.0f);
+            materialui_restore_scroll_anchor(viewer, 32.0f,
+                  VIDEO_SCALE_H(viewer->last_dims), disp_get_ptr()->header_height);
+            CHECK("shorter rows shift the wheel target back",
+                  viewer->scroll_target == 96.0f);
+            viewer->content_height = height;
+            viewer->dip_base_unit_size = step;
+         }
+         materialui_toggle(viewer, false);
+         materialui_toggle(viewer, true);
+         CHECK("closing stops wheel motion at the visible position",
+               !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE)
+               && viewer->scroll_y == 32.0f);
+         materialui_animate_scroll(viewer, 96.0f, MUI_ANIM_DURATION_SCROLL,
+               MUI_SCROLL_SELECTION);
+         materialui_toggle(viewer, false);
+         materialui_toggle(viewer, true);
+         CHECK("closing preserves navigation to the selected row",
+               viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE);
+         materialui_kill_scroll_animation(viewer, menu_st);
+         viewer->scroll_y = -12.0f;
+         viewer->pointer.y_accel = 4.0f;
+         materialui_pointer_up(viewer, 0, 0, 0, MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
+         CHECK("release starts a spring above the first row",
+               viewer->flags & MUI_FLAG_OVERSCROLL_ACTIVE);
+         materialui_toggle(viewer, false);
+         materialui_toggle(viewer, true);
+         CHECK("reopening settles overscroll at the list boundary",
+               !(viewer->flags & MUI_FLAG_OVERSCROLL_ACTIVE)
+               && viewer->overscroll_velocity == 0.0f && viewer->scroll_y == 0.0f);
+         viewer->scroll_y = scroll;
+      }
+      {
+         menu_input_pointer_t saved = menu_st->input_state.pointer;
+         menu_st->input_state.pointer.type = MENU_POINTER_DISABLED;
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+         viewer->flags |= MUI_FLAG_SCROLLBAR_DRAGGED;
+         gfx_thumbnail_set_stream_delay(MUI_THUMBNAIL_STREAM_DELAY_SCROLLBAR_DRAG);
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("disabling pointer input ends the drag without another click",
+               !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+               && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+         menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+         materialui_animate_scroll(viewer, viewer->scroll_y + 64.0f,
+               MUI_ANIM_DURATION_SCROLL, MUI_SCROLL_WHEEL);
+         menu_st->flags |= MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("opening the keyboard stops an in-flight wheel animation",
+               !(viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE));
+         materialui_animate_scroll(viewer, viewer->scroll_y + 64.0f,
+               MUI_ANIM_DURATION_SCROLL, MUI_SCROLL_SELECTION);
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("keyboard preserves navigation to the selected row",
+               viewer->flags & MUI_FLAG_SCROLL_ANIMATION_ACTIVE);
+         materialui_kill_scroll_animation(viewer, menu_st);
+         viewer->flags |= MUI_FLAG_SCROLLBAR_DRAGGED;
+         gfx_thumbnail_set_stream_delay(MUI_THUMBNAIL_STREAM_DELAY_SCROLLBAR_DRAG);
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("opening the keyboard releases the scrollbar and restores thumbnail timing",
+               !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+               && gfx_thumb_get_ptr()->stream_delay == viewer->thumbnail_stream_delay);
+         viewer->pointer_press_active = false;
+         menu_st->input_state.pointer.y_accel = 6.0f;
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("keyboard drags cannot scroll the underlying menu",
+               !(viewer->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+               && viewer->pointer.y_accel == 0.0f
+               && menu_st->input_state.pointer.y_accel == 0.0f
+               && (menu_st->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED));
+         /* The keyboard consumes the release without calling pointer_up. */
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(viewer->icon_size / 2,
+               viewer->sys_bar_height + viewer->icon_size / 2);
+         menu_st->input_state.pointer.flags = 0;
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("a release handled by the keyboard clears the cancelled press",
+               !viewer->pointer_press_active);
+         CHECK("keyboard masks header hover without moving the cursor",
+               !materialui_header_action_highlighted(viewer, 0)
+               && viewer->pointer.pos == menu_st->input_state.pointer.pos);
+         menu_st->flags &= ~MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("header hover returns when the keyboard closes",
+               materialui_header_action_highlighted(viewer, 0));
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+         {
+            menu_handle_t *menu = menu_st->driver_data;
+            const char *saved_text = menu->menu_state_text;
+            uint64_t saved_state = menu->state;
+            menu->menu_state_text = "Help";
+            BIT64_SET(menu->state, MENU_STATE_RENDER_MESSAGEBOX);
+            viewer->scroll_y = -12.0f;
+            viewer->overscroll_target = 0.0f;
+            viewer->overscroll_velocity = 4.0f;
+            viewer->flags |= MUI_FLAG_OVERSCROLL_ACTIVE;
+            materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+            CHECK("opening a message box settles the list at the top edge",
+                  !(viewer->flags & MUI_FLAG_OVERSCROLL_ACTIVE)
+                  && viewer->overscroll_velocity == 0.0f && viewer->scroll_y == 0.0f);
+            viewer->flags |= MUI_FLAG_SCROLLBAR_DRAGGED;
+            menu_st->input_state.pointer.y_accel = 6.0f;
+            materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+            CHECK("message box releases the scrollbar and isolates the drag",
+                  !(viewer->flags & MUI_FLAG_SCROLLBAR_DRAGGED)
+                  && !(viewer->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+                  && menu_st->input_state.pointer.y_accel == 0.0f
+                  && (menu_st->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED));
+            menu->menu_state_text = saved_text;
+            menu->state = saved_state;
+            menu_st->input_state.pointer.y_accel = 6.0f;
+            materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+            CHECK("a held dialog drag stays cancelled after dismissal",
+                  viewer->pointer_press_active && viewer->pointer_press_cancelled
+                  && !(viewer->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+                  && menu_st->input_state.pointer.y_accel == 0.0f);
+            CHECK("a cancelled dialog drag cannot highlight Back",
+                  !materialui_header_action_highlighted(viewer, 0));
+            menu_st->input_state.pointer.flags = 0;
+            test_release(viewer, 20, 200);
+            materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+            CHECK("releasing a dismissed dialog drag restores hover",
+                  !viewer->pointer_press_active
+                  && materialui_header_action_highlighted(viewer, 0));
+         }
+         menu_st->input_state.pointer.type = MENU_POINTER_DISABLED;
+         viewer->ignore_launch_press = true;
+         viewer->media.settings_returning = true;
+         materialui_render(viewer, VIDEO_SCALE_PACK(640, 480), false);
+         CHECK("closing the viewer ends a pending settings return",
+               !menu_media_controls_settings_active(&viewer->media));
+         CHECK("disabled pointer cannot leave a launch press pending",
+               !viewer->ignore_launch_press);
+         menu_st->input_state.pointer = saved;
+      }
+      config_get_ptr()->bools.input_menu_singleclick_playlists = single_click;
+   }
+   test_prepare(viewer);
+   {
+      float delta = anim_get_ptr()->delta_time;
+      viewer->browser_thumbnails_enabled = true;
+      {
+         file_list_t *parents = MENU_LIST_GET(menu_st->entries.list, 0);
+         struct item_file *parent = &parents->list[parents->size - 1];
+         char *directory = parent->path;
+         struct item_file saved = list->list[0];
+         size_t count = list->size;
+         unsigned dims = viewer->last_dims;
+         unsigned icon = viewer->icon_size;
+         viewer->last_dims = VIDEO_SCALE_PACK(1280, 720);
+         viewer->icon_size = 48;
+         list->size = 1;
+         list->list[0].type = FILE_TYPE_MOVIE;
+         list->list[0].path = (char*)"unsupported.avi";
+         CHECK("unsupported movies leave the list full width",
+               !materialui_browser_pane_width(viewer, menu_st));
+#ifdef HAVE_RMP4
+         list->list[0].path = (char*)"supported.mp4";
+#else
+         list->list[0].path = (char*)"supported.webm";
+#endif
+         CHECK("a supported movie reserves the preview pane",
+               materialui_browser_pane_width(viewer, menu_st) > 0);
+         parent->path = (char*)"media.zip#folder";
+         CHECK("archived movies leave the list full width",
+               !materialui_browser_pane_width(viewer, menu_st));
+         parent->path = directory;
+         list->list[0] = saved;
+         list->size = count;
+         viewer->last_dims = dims;
+         viewer->icon_size = icon;
+      }
+      anim_get_ptr()->delta_time = 100.0f;
+      materialui_browser_update(viewer, menu_st, false);
+      CHECK("slow preceding frame does not bypass the preview delay",
+            viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+      {
+         unsigned dims = viewer->last_dims;
+         unsigned pane = viewer->browser_pane_width;
+         char initial = viewer->browser_name[0];
+         viewer->last_dims = VIDEO_SCALE_PACK(1280, 720);
+         viewer->browser_pane_width = 480;
+         {
+            unsigned edge = 1280 - VIDEO_SCALE_W(viewer->nav_bar_layout_dims) - 480;
+            materialui_pointer_down(viewer, edge - 2, 360, 0, NULL, NULL, 0);
+            test_release(viewer, edge + 2, 360);
+            CHECK("crossing the preview divider cannot open the viewer",
+                  !test_showing(viewer)
+                  && viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+         }
+         /* Selection changed before the old preview was redrawn. */
+         viewer->browser_name[0] = '?';
+         test_release(viewer, 1000, 360);
+         CHECK("a stale preview tap cannot open the new selection",
+               !test_showing(viewer)
+               && viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+         viewer->browser_name[0] = initial;
+         {
+            struct item_file *item = &list->list[menu_st->selection_ptr];
+            char *path = item->path;
+            materialui_pointer_down(viewer, 1000, 360, 0, NULL, NULL, 0);
+            item->path = (char*)"replacement.mp4";
+            materialui_browser_update(viewer, menu_st, false);
+            test_release(viewer, 1000, 360);
+            CHECK("a redrawn preview requires a fresh tap",
+                  !test_showing(viewer)
+                  && viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+            item->path = path;
+            materialui_browser_update(viewer, menu_st, false);
+         }
+         materialui_pointer_down(viewer, 1000, 360, 0, NULL, NULL, 0);
+         materialui_cancel_pointer_press(viewer);
+         materialui_cancel_pointer_press(viewer);
+         test_release(viewer, 1000, 360);
+         CHECK("a late release cannot open a cancelled preview",
+               !test_showing(viewer)
+               && viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+         /* Another input can open the viewer before a late release. */
+         materialui_pointer_down(viewer, 1000, 360, 0, NULL, NULL, 0);
+         materialui_cancel_pointer_press(viewer);
+         viewer->flags |= MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS;
+         materialui_pointer_up(viewer, 800, 360, 0,
+               MENU_INPUT_GESTURE_SWIPE_LEFT, NULL, NULL, 0);
+         CHECK("a cancelled preview swipe cannot dismiss the viewer",
+               test_showing(viewer));
+         viewer->flags &= ~MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS;
+         materialui_pointer_down(viewer, 1000, 360, 0, NULL, NULL, 0);
+         materialui_cancel_pointer_press(viewer);
+         viewer->flags |= MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS;
+         materialui_pointer_up(viewer, 1000, 360, 0,
+               MENU_INPUT_GESTURE_LONG_PRESS, NULL, NULL, 0);
+         CHECK("a cancelled preview hold cannot dismiss the viewer",
+               test_showing(viewer));
+         viewer->flags &= ~MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS;
+         viewer->last_dims = dims;
+         viewer->browser_pane_width = pane;
+      }
+      menu_st->current_time_us += 49000;
+      materialui_browser_update(viewer, menu_st, false);
+      CHECK("brief selection does not open a movie decoder",
+            viewer->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN);
+      menu_st->current_time_us -= 49000;
+      viewer->browser_thumbnails_enabled = false;
+      materialui_browser_update(viewer, menu_st, false);
+      CHECK("hiding a pending preview clears its delay",
+            viewer->browser_preview_due == 0);
+      viewer->media.settings_returning = true;
+      viewer->browser_thumbnail.status = GFX_THUMBNAIL_STATUS_MISSING;
+      materialui_browser_update(viewer, menu_st, true);
+      CHECK("missing media releases the pending settings return",
+            !viewer->media.settings_returning);
+      viewer->browser_thumbnail.status = GFX_THUMBNAIL_STATUS_UNKNOWN;
+      {
+         char initial = viewer->browser_name[0];
+         size_t selected = menu_st->selection_ptr;
+         /* The old row now belongs to a different file. */
+         viewer->browser_name[0] = '?';
+         viewer->media.settings_returning = true;
+         materialui_media_settings_show(viewer);
+         CHECK("a removed file cannot reopen the replacement row",
+               !test_showing(viewer) && !viewer->media.settings_returning
+               && menu_st->selection_ptr == selected);
+         viewer->browser_name[0] = initial;
+         {
+            struct item_file *item = &list->list[selected];
+            unsigned type = item->type;
+            item->type = FILE_TYPE_DIRECTORY;
+            viewer->media.settings_returning = true;
+            materialui_media_settings_show(viewer);
+            CHECK("a same-name directory cannot reopen the viewer",
+                  !test_showing(viewer) && !viewer->media.settings_returning);
+            materialui_browser_update(viewer, menu_st, false);
+            CHECK("a directory with a movie extension has no preview path",
+                  !*viewer->browser_path && !viewer->browser_preview);
+            item->type = type;
+         }
+      }
+      anim_get_ptr()->delta_time = delta;
+   }
+#endif
+   CHECK("closed browser does not upload hidden video",uploads==0);
+   CHECK("movie activation is consumed before core launch",
+         test_action(viewer,MENU_ACTION_OK)==MENU_ACTION_NOOP
+         &&test_showing(viewer));
+   if(failures)goto media_test_done;
+#ifdef TEST_MATERIALUI
+   {
+      bool hidden = viewer->media.view.statusbars_hidden;
+      if (getenv("MEDIA_TEST_SETTINGS"))
+      {
+         /* A context reset can discard the texture while Settings is open. */
+         gfx_thumbnail_reset(&viewer->browser_thumbnail);
+         viewer->media.settings_returning = true;
+         materialui_browser_update(viewer, menu_st, false);
+         CHECK("settings return requests unloaded browser media",
+               viewer->browser_thumbnail.status != GFX_THUMBNAIL_STATUS_UNKNOWN);
+      }
+      viewer->media.view.statusbars_hidden = false;
+      materialui_render_fullscreen_thumbnails(viewer, disp_get_ptr(), NULL,
+            VIDEO_SCALE_PACK(32, 16), 32, menu_st->selection_ptr);
+      CHECK("a collapsed viewport keeps the movie viewer open", test_showing(viewer));
+      viewer->media.view.statusbars_hidden = hidden;
+      if (!test_showing(viewer)) goto media_test_done;
+   }
+#endif
+   for(tick=0;tick<2000;tick++)
+   {
+      render(menu_st);
+      if((native_gpu?test_thumbnail(viewer)->texture!=0:uploads!=0)
+            &&viewer->media.controls.target.user)break;
+      retro_sleep(1);
+   }
+   if(native_gpu)
+   {
+      gfx_surface_player_t *player=(gfx_surface_player_t*)test_thumbnail(viewer)->anim_player;
+      CHECK("real movie reaches the GPU texture",test_thumbnail(viewer)->texture!=0);
+      CHECK("preview uses the decoding worker",player&&player->threaded);
+      if(getenv("MEDIA_TEST_HDR_AV1"))
+      {
+         gfx_surface_t *surface=(gfx_surface_t*)test_thumbnail(viewer)->anim_surface;
+         CHECK("HDR AV1 preserves 10-bit samples at the importer",surface&&surface->imported
+               &&(surface->import.pixfmt==IMAGE_PIXFMT_P010
+                  ||surface->import.pixfmt==IMAGE_PIXFMT_YUV10_FP16));
+         CHECK("coded HDR metadata reaches the importer",surface
+               &&surface->import.color.max_cll==1000&&surface->import.color.max_fall==400
+               &&surface->import.color.transfer==test_hdr_transfer());
+      }
+      CHECK("preview uses the windowed file feeder",test_thumbnail(viewer)->anim_sess
+            &&gfx_anim_preview_windowed((gfx_anim_preview_t*)test_thumbnail(viewer)->anim_sess));
+   }
+   else CHECK("real movie pixels reach texture boundary",uploads&&uploaded_pixels);
+   CHECK("browser media controls are reachable",viewer->media.controls.target.user==test_thumbnail(viewer));
+   CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &viewer->media, render));
+   if (getenv("MEDIA_TEST_MIXED_NAVIGATION"))
+   {
+      CHECK("mixed media browsing", media_mixed_navigation_check(menu_st,
+            argv[1], &viewer->media, test_folder_shown, test_history_ready,
+            test_history_image, render));
+      goto media_test_done;
+   }
+   if (getenv("MEDIA_TEST_CADENCE_HZ"))
+   {
+      CHECK("movie timestamps supply stable source cadence",
+            media_cadence_check(menu_st, &viewer->media, render));
+   }
+   if (folder)
+   {
+      CHECK("natural folder playback reaches next episode and stops",
+            media_folder_drive(menu_st, &viewer->media, render,
+                  test_folder_stage, test_folder_shown, viewer));
+      test_action(viewer, MENU_ACTION_CANCEL);
+      render(menu_st);
+      CHECK("Back cancels the folder queue", !test_showing(viewer) && !viewer->media.queue);
+#if defined(TEST_MATERIALUI)
+      gfx_thumbnail_reset(&viewer->browser_thumbnail);
+#else
+      gfx_thumbnail_reset(&viewer->thumbnails.left);
+      gfx_thumbnail_reset(&viewer->thumbnails.right);
+#endif
+      goto media_test_done;
+   }
+#ifdef _WIN32
+   if (getenv("MEDIA_TEST_MODAL_MODE"))
+   {
+      CHECK(getenv("MEDIA_TEST_MODAL_AUDIO_ONLY")
+            ? "movie audio continues inside the native modal loop without capture"
+            : "movie pixels and audio continue inside the native modal loop",
+            native_gpu && media_native_modal_playback(menu_st, test_current_target));
+      goto media_test_done;
+   }
+#endif
+   if (getenv("MEDIA_TEST_WINDOW_TOGGLE"))
+   {
+      CHECK("window fullscreen toggles retain seeking and updating pixels",
+            native_gpu && media_native_window_toggle(menu_st, render,
+               test_current_target));
+      goto media_test_done;
+   }
+   if (getenv("MEDIA_TEST_AUDIO_TRACKS"))
+   {
+      int selected;
+      CHECK("real menu audio selector preserves position and pause",
+            media_test_audio_tracks(&viewer->media, menu_st, render_subtitles));
+      selected = viewer->media.controls.target.audio_track_index;
+      driver_uninit(DRIVER_VIDEO_MASK, DRIVER_LIFETIME_RESET);
+      drivers_init(config_get_ptr(), DRIVER_VIDEO_MASK, DRIVER_LIFETIME_RESET, false);
+      viewer = (test_viewer_t*)menu_st->userdata;
+      CHECK("selected audio survives video reinit",
+            media_test_audio_restored(&viewer->media, selected, menu_st, render_subtitles));
+      goto media_test_done;
+   }
+   CHECK("confirm pauses through menu adapter",
+         test_action(viewer,MENU_ACTION_OK)==MENU_ACTION_NOOP
+         &&gfx_thumbnail_get_playback_state(test_thumbnail(viewer),menu_st->current_time_us,&state)&&state.paused);
+   CHECK("sidecar subtitle owner, delay and disable apply",
+         media_test_subtitles(&viewer->media, menu_st, render_subtitles));
+   if(native_gpu)
+   {
+      gfx_media_target_t target=viewer->media.controls.target;
+      uint32_t first=0,middle=0,again=0;
+      unsigned burst;
+      for(tick=0;tick<2000&&(test_thumbnail(viewer)->alpha<0.9999f||!test_fade_ready(viewer));tick++)
+      { render(menu_st);retro_sleep(1); }
+      CHECK("thumbnail fades complete before pixel comparison",test_thumbnail(viewer)->alpha>=0.9999f&&test_fade_ready(viewer));
+      CHECK("paused start picture reaches renderer",media_native_seek_capture(menu_st,render,&target,first_video_us,0,0,0,&first));
+      if(getenv("MEDIA_TEST_HDR_TIMELINE"))CHECK("start picture has initial HDR metadata",test_hdr_import_matches(viewer,1000,400));
+      CHECK("seek changes the rendered movie picture",media_native_seek_capture(menu_st,render,&target,first_video_us+375000,first,1,1,&middle));
+      if(getenv("MEDIA_TEST_HDR_TIMELINE"))CHECK("forward seek imports changed HDR metadata",test_hdr_import_matches(viewer,2000,600));
+      CHECK("backward seek restores the rendered picture",media_native_seek_capture(menu_st,render,&target,first_video_us,first,-1,2,&again));
+      if(getenv("MEDIA_TEST_HDR_TIMELINE"))CHECK("backward seek restores initial HDR metadata",test_hdr_import_matches(viewer,1000,400));
+      for(burst=0;burst<16;burst++)
+      {
+         CHECK("burst request accepted",target.seek(target.user,burst&1?first_video_us+375000:first_video_us,cpu_features_get_time_usec()));
+         render(menu_st);retro_sleep(1);
+      }
+      CHECK("latest burst target reaches renderer while paused",media_native_seek_capture(menu_st,render,&target,first_video_us+375000,first,1,3,&middle));
+      if(getenv("MEDIA_TEST_HDR_TIMELINE"))CHECK("latest burst imports changed HDR metadata",test_hdr_import_matches(viewer,2000,600));
+      printf("rendered media hashes: %08x %08x %08x\n",first,middle,again);
+   }
+   render(menu_st);
+   selection=(unsigned)menu_st->selection_ptr;
+   x=(unsigned)(viewer->media.controls.layout.timeline.x+viewer->media.controls.layout.timeline.w/2);
+   y=(unsigned)(viewer->media.controls.layout.timeline.y+1);
+   menu_st->input_state.pointer.type=MENU_POINTER_MOUSE;
+   menu_st->input_state.pointer.pos=VIDEO_POS_PACK(0,0);menu_st->input_state.pointer.flags=0;render(menu_st);
+   menu_st->input_state.pointer.pos=VIDEO_POS_PACK(x,y);menu_st->input_state.pointer.flags=MENU_INP_PTR_FLG_PRESSED;
+   render(menu_st);CHECK("timeline press captured",viewer->media.controls.dragging);
+   test_release(viewer,x,y);
+   CHECK("release keeps fullscreen and browser selection",
+         test_showing(viewer)&&menu_st->selection_ptr==selection);
+   menu_st->input_state.pointer.flags=0;
+   for(tick=0;tick<2000&&seeking;tick++)
+   {
+      render(menu_st);gfx_thumbnail_get_playback_state(test_thumbnail(viewer),menu_st->current_time_us,&state);
+      seeking=state.seeking;retro_sleep(1);
+   }
+   printf("texture seek: pending=%d paused=%d position_us=%ld ticks=%d\n",
+         (int)seeking,(int)state.paused,(long)state.position_us,tick);
+   CHECK("seek lands while user pause is preserved",!seeking&&state.paused&&state.position_us>0);
+   {
+      int64_t position = state.position_us;
+      bool restored = false;
+      driver_uninit(DRIVER_VIDEO_MASK, DRIVER_LIFETIME_RESET);
+      drivers_init(config_get_ptr(), DRIVER_VIDEO_MASK, DRIVER_LIFETIME_RESET, false);
+      viewer = (test_viewer_t*)menu_st->userdata;
+      old_poke = video->poke;
+      if (!native_gpu)
+         video->poke = &poke;
+      for (tick = 0; tick < 2000 && !restored; tick++)
+      {
+         render(menu_st);
+         restored = gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+               menu_st->current_time_us, &state)
+               && !state.seeking && state.paused
+               && state.position_us >= position - 100000
+               && state.position_us <= position + 100000;
+         if (!restored)
+            retro_sleep(1);
+      }
+      CHECK("video reinit preserves the paused movie position", restored);
+   }
+   CHECK("Stop is consumed by the transport",test_action(viewer,MENU_ACTION_START)==MENU_ACTION_NOOP);
+   seeking=true;
+   for(tick=0;tick<2000&&seeking;tick++)
+   {
+      render(menu_st);
+      gfx_thumbnail_get_playback_state(test_thumbnail(viewer),menu_st->current_time_us,&state);
+      seeking=state.seeking;retro_sleep(1);
+   }
+   CHECK("Stop lands at the start and stays paused",!seeking&&state.paused&&state.position_us==0);
+
+#if defined(TEST_MATERIALUI)
+   {
+      unsigned back_x = viewer->icon_size / 2;
+      unsigned back_y = viewer->sys_bar_height + viewer->icon_size / 2;
+      unsigned bars = config_get_ptr()->uints.media_player_statusbars;
+      config_get_ptr()->uints.media_player_statusbars = 2;
+      render(menu_st);
+      materialui_pointer_down(viewer, back_x, back_y, 0, NULL, NULL, 0);
+      menu_st->input_state.pointer.pos = VIDEO_POS_PACK(back_x, back_y);
+      menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+      config_get_ptr()->uints.media_player_statusbars = 1;
+      render(menu_st);
+      CHECK("revealing the header does not highlight Back",
+            !materialui_header_action_highlighted(viewer, 0));
+      menu_st->input_state.pointer.flags = 0;
+      test_release(viewer, back_x, back_y);
+      CHECK("revealing the header cannot trigger Back", test_showing(viewer));
+      render(menu_st);
+      CHECK("movie controls are active before header Back",
+            viewer->media.controls.target.user && !viewer->media.controls.statusbars_hidden);
+      {
+         gfx_media_rect_t play = viewer->media.controls.layout.buttons[0];
+         unsigned px = play.x + play.w / 2;
+         unsigned py = play.y + play.h / 2;
+         materialui_pointer_down(viewer, px, viewer->media.controls.layout.panel.y - 10,
+               0, NULL, NULL, 0);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(px, py);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+         render(menu_st);
+         CHECK("dragging from the movie onto Play leaves it unhighlighted",
+               viewer->media.controls.hover < 0);
+         menu_st->input_state.pointer.flags = 0;
+         materialui_pointer_up(viewer, px, py, 0, MENU_INPUT_GESTURE_SWIPE_DOWN, NULL, NULL, 0);
+         CHECK("a movie drag ending on Play keeps playback paused",
+               gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+                  menu_st->current_time_us, &state) && state.paused);
+         materialui_pointer_down(viewer, play.x, py, 0, NULL, NULL, 0);
+         CHECK("Play captures the initial press", viewer->media.controls.press_target == 0);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(play.x - 1, py);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+         render(menu_st);
+         CHECK("one pixel of motion keeps Play highlighted before dragging",
+               viewer->media.controls.hover == 0);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(x, y);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+         render(menu_st);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(px, py);
+         render(menu_st);
+         CHECK("a cancelled drag cannot highlight Play again",
+               viewer->media.controls.hover < 0);
+         menu_st->input_state.pointer.flags = 0;
+         materialui_pointer_up(viewer, px, py, 0, MENU_INPUT_GESTURE_NONE, NULL, NULL, 0);
+         CHECK("dragging away and back to Play keeps the movie paused",
+               gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+                  menu_st->current_time_us, &state) && state.paused
+               && !viewer->media.controls.held && !viewer->media.controls.release_inhibit);
+         render(menu_st);
+         CHECK("mouse hover returns to Play after release",
+               viewer->media.controls.hover == 0);
+         materialui_pointer_down(viewer, px, py, 0, NULL, NULL, 0);
+         interrupt_media_press(menu_st);
+         test_release(viewer, px, py);
+         CHECK("a Play press interrupted by a dialog leaves the movie paused",
+               gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+                  menu_st->current_time_us, &state) && state.paused);
+         /* No idle frame between the cancelled release and the next tap. */
+         materialui_pointer_down(viewer, px, py, 0, NULL, NULL, 0);
+         test_release(viewer, px, py);
+         CHECK("the first Play tap after dismissal resumes playback",
+               gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+                  menu_st->current_time_us, &state) && !state.paused);
+         materialui_pointer_down(viewer, px, py, 0, NULL, NULL, 0);
+         test_release(viewer, px, py);
+         CHECK("a second tap pauses playback again",
+               gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+                  menu_st->current_time_us, &state) && state.paused);
+      }
+      materialui_pointer_down(viewer, back_x, back_y, 0, NULL, NULL, 0);
+      menu_st->input_state.pointer.pos = VIDEO_POS_PACK(x, y);
+      menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+      render(menu_st);
+      CHECK("dragging from Back across the timeline cannot start a seek",
+            !viewer->media.controls.held && !viewer->media.controls.dragging);
+      menu_st->input_state.pointer.flags = 0;
+      materialui_pointer_up(viewer, x, y, 0, MENU_INPUT_GESTURE_SWIPE_RIGHT, NULL, NULL, 0);
+      CHECK("a swipe from Back leaves the next playback tap available",
+            test_showing(viewer) && !viewer->media.controls.release_inhibit);
+      materialui_pointer_down(viewer, x, y, 0, NULL, NULL, 0);
+      CHECK("the next timeline press is captured", viewer->media.controls.dragging);
+      interrupt_media_press(menu_st);
+      CHECK("a message box cancels the scrub without seeking",
+            !viewer->media.controls.dragging && !viewer->media.controls.held
+            && gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+               menu_st->current_time_us, &state) && !state.seeking && state.position_us == 0);
+      test_release(viewer, x, y);
+      materialui_pointer_down(viewer, x, y, 0, NULL, NULL, 0);
+      CHECK("a fresh scrub works immediately after dialog dismissal",
+            viewer->media.controls.dragging);
+      {
+         void *target = viewer->media.controls.target.user;
+         menu_st->flags |= MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+         materialui_render(viewer, viewer->last_dims, false);
+         CHECK("keyboard cancels the scrub but keeps the active movie",
+               target && viewer->media.controls.target.user == target
+               && viewer->media.fullscreen && !viewer->media.controls.dragging
+               && !viewer->media.controls.held);
+         menu_st->flags &= ~MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
+         menu_st->input_state.pointer.flags = 0;
+         test_release(viewer, x, y);
+         materialui_pointer_down(viewer, x, y, 0, NULL, NULL, 0);
+         CHECK("the timeline accepts a fresh press as the keyboard closes",
+               viewer->media.controls.dragging);
+      }
+      {
+         gfx_media_controls_t *controls = &viewer->media.controls;
+         gfx_media_rect_t play = controls->layout.buttons[0];
+         int64_t middle = controls->drag_us;
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(x + 1, y);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+         render(menu_st);
+         CHECK("timeline tap preview stays at the press origin before dragging",
+               controls->dragging && controls->drag_us == middle);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(
+               play.x + play.w / 2, play.y + play.h / 2);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+         render(menu_st);
+         CHECK("scrubbing across Play does not highlight it", controls->hover != 0);
+         CHECK("scrubbing across Play still tracks horizontal movement",
+               controls->dragging && controls->drag_us < middle);
+         menu_st->input_state.pointer.flags = 0;
+      }
+      materialui_pointer_up(viewer, back_x, back_y, 0, MENU_INPUT_GESTURE_NONE, NULL, NULL, 0);
+      CHECK("releasing a timeline drag over Back keeps the viewer open",
+            test_showing(viewer) && !viewer->media.controls.dragging);
+      {
+         unsigned dims = viewer->last_dims;
+         materialui_pointer_down(viewer, back_x, back_y, 0, NULL, NULL, 0);
+         menu_st->input_state.pointer.pos = VIDEO_POS_PACK(back_x, back_y);
+         menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+         materialui_render(viewer, VIDEO_SCALE_PACK(VIDEO_SCALE_H(dims),
+               VIDEO_SCALE_W(dims)), false);
+         materialui_render(viewer, dims, false);
+         menu_st->input_state.pointer.flags = 0;
+         test_release(viewer, back_x, back_y);
+         CHECK("rotating during a Back press keeps the movie open",
+               test_showing(viewer) && menu_st->selection_ptr == selection);
+      }
+      materialui_pointer_down(viewer, back_x, back_y, 0, NULL, NULL, 0);
+      menu_st->input_state.pointer.pos = VIDEO_POS_PACK(back_x, back_y);
+      menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+      render(menu_st);
+      CHECK("pressing visible Back highlights the arrow",
+            materialui_header_action_highlighted(viewer, 0));
+      menu_st->input_state.pointer.flags = 0;
+      test_release(viewer, back_x, back_y);
+      config_get_ptr()->uints.media_player_statusbars = bars;
+      CHECK("header Back closes the movie without leaving the list",
+            !test_showing(viewer) && menu_st->selection_ptr == selection);
+      render(menu_st);
+   }
+#else
+   test_action(viewer,MENU_ACTION_CANCEL);render(menu_st);
+#endif
+   CHECK("Back closes the browser movie viewer",!test_showing(viewer));
+#if defined(TEST_MATERIALUI)
+   CHECK("closed browser movie is suspended",viewer->browser_suspended);
+   test_action(viewer,MENU_ACTION_OK);render(menu_st);
+   CHECK("reopening retains user pause",gfx_thumbnail_get_playback_state(test_thumbnail(viewer),
+         menu_st->current_time_us,&state)&&state.paused);
+#else
+   CHECK("disabled thumbnails do not keep a hidden movie running",
+         !viewer->thumbnails.left.anim_player&&!viewer->thumbnails.right.anim_player);
+   gfx_thumbnail_request_file(menu_st->thumbnail_path_data->content_path,&viewer->thumbnails.right,0);
+   gfx_thumbnail_set_paused(&viewer->thumbnails.right,true,menu_st->current_time_us);
+   test_action(viewer,MENU_ACTION_OK);render(menu_st);
+   CHECK("activation reuses an existing matching paused preview",
+         gfx_thumbnail_get_playback_state(test_thumbnail(viewer),menu_st->current_time_us,&state)&&state.paused);
+#endif
+#if defined(TEST_MATERIALUI)
+   CHECK("ordinary file installed",file_list_append(list,"notes.txt","",FILE_TYPE_PLAIN,0,0));
+   menu_st->driver_ctx->list_insert(viewer,list,"notes.txt",directory,"",1,FILE_TYPE_PLAIN);
+   menu_st->selection_ptr=1;render(menu_st);
+   CHECK("ordinary file retires browser movie and controls",!*viewer->browser_path&&!viewer->media.controls.target.user);
+   viewer->first_onscreen_entry=viewer->last_onscreen_entry=1;
+   CHECK("ordinary file retains existing activation action",test_action(viewer,MENU_ACTION_OK)==MENU_ACTION_OK&&!test_showing(viewer));
+   {
+      float fade = gfx_thumb_get_ptr()->fade_duration;
+      size_t next = list->size;
+      CHECK("second movie installed", file_list_append(list, "next.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+      menu_st->driver_ctx->list_insert(viewer, list, "next.mp4", directory, "", next, FILE_TYPE_MOVIE);
+      gfx_thumbnail_set_fade_duration(150.0f);
+      menu_st->selection_ptr = 0;
+      test_prepare(viewer);
+      test_action(viewer, MENU_ACTION_OK);
+      CHECK("movie viewer reopened", test_showing(viewer));
+      if (!native_gpu)
+      {
+         unsigned dims = VIDEO_SCALE_PACK(640, 480);
+         gfx_animation_update(menu_st->current_time_us, false, 1.0f, dims);
+         viewer->fullscreen_thumbnail_alpha = 0.4f;
+         test_action(viewer, MENU_ACTION_CANCEL);
+         menu_st->current_time_us += 30000;
+         gfx_animation_update(menu_st->current_time_us, false, 1.0f, dims);
+         CHECK("Back fades smoothly from partial opacity",
+               viewer->fullscreen_thumbnail_alpha > 0.0f
+               && viewer->fullscreen_thumbnail_alpha < 0.4f);
+         menu_st->current_time_us += 31000;
+         gfx_animation_update(menu_st->current_time_us, false, 1.0f, dims);
+         CHECK("Back finishes a 40 percent fade in 60 ms",
+               viewer->fullscreen_thumbnail_alpha == 0.0f);
+         test_action(viewer, MENU_ACTION_OK);
+      }
+      viewer->fullscreen_thumbnail_alpha = 1.0f;
+      test_action(viewer, MENU_ACTION_CANCEL);
+      CHECK("Back starts fading the current movie", !test_showing(viewer)
+            && viewer->fullscreen_thumbnail_alpha > 0.0f);
+      viewer->fullscreen_thumbnail_alpha = 0.6f;
+      test_action(viewer, MENU_ACTION_OK);
+      CHECK("reopening the same movie reverses its fade without a flash",
+            test_showing(viewer) && viewer->fullscreen_thumbnail_alpha == 0.6f);
+      test_action(viewer, MENU_ACTION_CANCEL);
+      menu_st->selection_ptr = next;
+      materialui_browser_update(viewer, menu_st, false);
+      CHECK("new selection cannot inherit the previous viewer fade",
+            viewer->fullscreen_thumbnail_alpha == 0.0f);
+      gfx_thumbnail_set_fade_duration(fade);
+   }
+   gfx_thumbnail_reset(test_thumbnail(viewer));
+#else
+   gfx_thumbnail_reset(&viewer->thumbnails.left);gfx_thumbnail_reset(&viewer->thumbnails.right);
+#endif
+media_test_done:
+   gfx_thumbnail_anim_worker_deinit();video->poke=old_poke;
+   main_exit(NULL);printf("texture menu media: %u failure(s)\n",failures);return failures?1:0;
+}

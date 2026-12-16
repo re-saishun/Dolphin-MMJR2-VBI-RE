@@ -1,0 +1,1005 @@
+/* Menu mouse and touchscreen input through the real frame loop.
+ *
+ * Links the shipping RetroArch objects with only main() replaced and
+ * drives the real frame loop, runloop_iterate(), with a scripted input
+ * driver in place of the null one.  The scripted driver behaves like a
+ * real one: input_state() reports what the last poll() latched.
+ *
+ * The bug this pins: with the pen support, the menu gave every pointer
+ * that is not a touchscreen no gesture at all on release.  A mouse is
+ * such a pointer, and its left click reaches the menu drivers as a tap
+ * gesture, so the click was thrown away - in every menu driver, on
+ * every platform.  Moving the pointer, the wheel and the right button
+ * take other paths and kept working, which is how it went unnoticed.
+ *
+ * The claims:
+ *
+ *   1. Moving the mouse moves the menu's pointer, and the entry under
+ *      it is the one the menu reports.
+ *   2. A left click on an entry selects it: clicking Settings opens
+ *      Settings.
+ *   3. A right click goes back.
+ *   4. The wheel scrolls a list longer than the screen, down and up.
+ *   5. A press held past the long-press time is not a click.
+ *
+ * The null video driver has no viewport and never draws a menu frame,
+ * and RGUI reads the pointer while drawing.  So the harness's video
+ * driver supplies both, the way a real one does: a viewport the size
+ * of RGUI's framebuffer, which makes mouse coordinates menu
+ * coordinates, and the menu's per-frame call.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <boolean.h>
+#include <libretro.h>
+#include <lists/file_list.h>
+#include <file/config_file.h>
+#include <time/rtime.h>
+#include <string/stdstring.h>
+
+#include "../../../menu/menu_driver.h"
+#include "../../../input/input_driver.h"
+#include "../../../gfx/video_driver.h"
+#include "../../../gfx/gfx_display.h"
+#include "../../../configuration.h"
+#include "../../../retroarch.h"
+#include "../../../runloop.h"
+#include "../../../frontend/frontend_driver.h"
+
+static unsigned failures = 0;
+
+#define CHECK(cond, ...) \
+   do { \
+      if (!(cond)) \
+      { \
+         fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+         fprintf(stderr, __VA_ARGS__); \
+         fprintf(stderr, "\n"); \
+         failures++; \
+      } \
+   } while (0)
+
+/* ------------------------------------------------------------------ */
+/* Scripted input driver: a mouse                                     */
+/* ------------------------------------------------------------------ */
+
+struct mouse
+{
+   int16_t x, y;
+   bool    left, right, wheel_up, wheel_down;
+   int16_t touch_y;
+   bool    touch;
+};
+
+static struct mouse held;     /* what the "user" is doing */
+static struct mouse latched;  /* what the last poll saw */
+static input_driver_t scripted;
+
+static void scripted_poll(void *data)
+{
+   (void)data;
+   latched         = held;
+   /* A wheel notch is one poll long. */
+   held.wheel_up   = false;
+   held.wheel_down = false;
+}
+
+static int16_t scripted_input_state(
+      void *data,
+      const input_device_driver_t *joypad,
+      rarch_joypad_info_t *joypad_info,
+      const retro_keybind_set *binds,
+      unsigned port, unsigned device, unsigned idx, unsigned id)
+{
+   (void)data; (void)joypad; (void)joypad_info;
+   (void)binds;
+
+   if (port != 0)
+      return 0;
+
+   if ((device == RETRO_DEVICE_POINTER || device == RARCH_DEVICE_POINTER_SCREEN)
+         && idx == 0)
+   {
+      if (id == RETRO_DEVICE_ID_POINTER_PRESSED)
+         return latched.touch;
+      if (id == RETRO_DEVICE_ID_POINTER_Y)
+         return latched.touch_y;
+      return 0;
+   }
+   if (device == RARCH_DEVICE_MOUSE_SCREEN)
+   {
+      if (id == RETRO_DEVICE_ID_MOUSE_X)
+         return latched.x;
+      if (id == RETRO_DEVICE_ID_MOUSE_Y)
+         return latched.y;
+   }
+   else if (device == RETRO_DEVICE_MOUSE)
+   {
+      switch (id)
+      {
+         case RETRO_DEVICE_ID_MOUSE_LEFT:
+            return latched.left;
+         case RETRO_DEVICE_ID_MOUSE_RIGHT:
+            return latched.right;
+         case RETRO_DEVICE_ID_MOUSE_WHEELUP:
+            return latched.wheel_up;
+         case RETRO_DEVICE_ID_MOUSE_WHEELDOWN:
+            return latched.wheel_down;
+         default:
+            break;
+      }
+   }
+   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scripted video driver: a viewport and the menu's frame call        */
+/* ------------------------------------------------------------------ */
+
+static video_driver_t scripted_video;
+static bool (*null_frame)(void *, const void *, unsigned, uint64_t,
+      unsigned, const char *, video_frame_info_t *);
+
+/* The null context has no physical display. Supply a density so
+ * the menu can distinguish drags from stationary presses. */
+static bool scripted_metrics(void *data, enum display_metric_types type,
+      float *value)
+{
+   (void)data;
+   if (type != DISPLAY_METRIC_DPI)
+      return false;
+   *value = 96.0f;
+   return true;
+}
+
+static void scripted_viewport_info(void *data, struct video_viewport *vp)
+{
+   (void)data;
+   memset(vp, 0, sizeof(*vp));
+   vp->dims = disp_get_ptr()->framebuf_dims;
+}
+
+static bool scripted_frame(void *data, const void *frame, unsigned dims,
+      uint64_t frame_count, unsigned pitch, const char *msg,
+      video_frame_info_t *video_info)
+{
+   if (video_info)
+      menu_driver_frame(
+            (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) != 0,
+            video_info);
+   return null_frame(data, frame, dims, frame_count, pitch, msg,
+         video_info);
+}
+
+static void scripted_install(void)
+{
+   input_driver_state_t *input_st = input_state_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+
+   scripted                       = *input_st->current_driver;
+   scripted.poll                  = scripted_poll;
+   scripted.input_state           = scripted_input_state;
+   /* its keys are answered by input_state */
+   scripted.keys_down             = NULL;
+   input_st->current_driver       = &scripted;
+
+   scripted_video                 = *video_st->current_video;
+   null_frame                     = scripted_video.frame;
+   scripted_video.frame           = scripted_frame;
+   scripted_video.viewport_info   = scripted_viewport_info;
+   video_st->current_video        = &scripted_video;
+   video_st->current_video_context.get_metrics = scripted_metrics;
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+/* One frame through the real loop, paced at roughly 60 Hz. */
+#define FRAME_US 16667
+
+static void frames(unsigned n)
+{
+   while (n--)
+   {
+      runloop_iterate();
+      usleep(FRAME_US);
+   }
+}
+
+static file_list_t *entries(void)
+{
+   menu_list_t *menu_list = menu_state_get_ptr()->entries.list;
+   return menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+}
+
+static size_t stack_depth(void)
+{
+   menu_list_t *menu_list = menu_state_get_ptr()->entries.list;
+   return menu_list ? MENU_LIST_GET(menu_list, 0)->size : 0;
+}
+
+/* The entry the menu says is under the pointer. */
+static unsigned pointed_entry(void)
+{
+   return menu_state_get_ptr()->input_state.ptr;
+}
+
+static int entry_index(const char *label)
+{
+   file_list_t *buf = entries();
+   size_t i;
+
+   for (i = 0; buf && i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label, label))
+         return (int)i;
+   return -1;
+}
+
+/* Move the mouse down the screen until the menu reports @entry under
+ * it. The layout is the menu driver's business, so the row is found by
+ * asking rather than computed. Returns false if no row is. */
+static bool point_at(unsigned entry)
+{
+   unsigned fb_height = VIDEO_SCALE_H(disp_get_ptr()->framebuf_dims);
+   unsigned y;
+
+   held.x = (int16_t)(VIDEO_SCALE_W(disp_get_ptr()->framebuf_dims) / 2);
+
+   for (y = 0; y < fb_height; y += 2)
+   {
+      held.y = (int16_t)y;
+      frames(2);
+      if (     pointed_entry() == entry
+            && VIDEO_POS_Y(menu_state_get_ptr()->input_state.pointer.pos) == (int16_t)y)
+      {
+         /* A row is several pixels tall: stop a little inside it. */
+         held.y = (int16_t)(y + 2);
+         frames(2);
+         return pointed_entry() == entry;
+      }
+   }
+   return false;
+}
+
+static void click(bool right, unsigned held_frames)
+{
+   if (right)
+      held.right = true;
+   else
+      held.left  = true;
+   frames(held_frames);
+   held.left  = false;
+   held.right = false;
+   frames(10);
+}
+
+/* ------------------------------------------------------------------ */
+/* Lanes                                                              */
+/* ------------------------------------------------------------------ */
+
+/* 1: the pointer reaches the menu. */
+static void lane_pointer_moves(void)
+{
+   unsigned had     = failures;
+   file_list_t *buf = entries();
+   unsigned last    = buf ? (unsigned)buf->size - 1 : 0;
+
+   CHECK(buf && buf->size >= 3, "the main menu has fewer than 3 entries");
+   CHECK(point_at(0), "moving the mouse never pointed at the first entry");
+   CHECK(point_at(last), "moving the mouse never pointed at the last entry");
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_MOUSE,
+         "the menu did not take the pointer for a mouse");
+
+   if (failures == had)
+      fprintf(stderr, "[pass] moving the mouse points at entries\n");
+}
+
+static void check_settings_wheel(void)
+{
+   size_t top;
+
+   top = menu_state_get_ptr()->entries.begin;
+   held.wheel_down = true;
+   frames(5);
+   CHECK(menu_state_get_ptr()->entries.begin > top,
+         "the wheel did not scroll the Settings list down"
+         " (%u entries, still starting at %u)",
+         (unsigned)(entries() ? entries()->size : 0),
+         (unsigned)menu_state_get_ptr()->entries.begin);
+
+   top = menu_state_get_ptr()->entries.begin;
+   held.wheel_up = true;
+   frames(5);
+   CHECK(menu_state_get_ptr()->entries.begin < top,
+         "the wheel did not scroll the Settings list back up"
+         " (still starting at %u)",
+         (unsigned)menu_state_get_ptr()->entries.begin);
+}
+
+/* 2, 4 and 3, in the order a user would: open Settings with a left
+ * click, scroll its list with the wheel, go back with a right click. */
+static void lane_click_wheel_and_back(void)
+{
+   unsigned had   = failures;
+   int settings   = entry_index("settings");
+   size_t depth   = stack_depth();
+
+   CHECK(settings >= 0, "no Settings entry in the main menu");
+   if (settings < 0)
+      return;
+
+   CHECK(point_at((unsigned)settings),
+         "could not point the mouse at Settings");
+
+   click(false, 3);
+
+   CHECK(stack_depth() == depth + 1,
+         "a left click on Settings did not open it (menu depth %u,"
+         " expected %u): the click was not taken as a tap",
+         (unsigned)stack_depth(), (unsigned)(depth + 1));
+
+   if (failures == had)
+      fprintf(stderr, "[pass] a left click opens the entry under it\n");
+
+   if (stack_depth() == depth + 1)
+   {
+      unsigned had_wheel = failures;
+
+      check_settings_wheel();
+
+      if (failures == had_wheel)
+         fprintf(stderr, "[pass] the wheel scrolls the list\n");
+   }
+
+   {
+      unsigned had_back = failures;
+
+      click(true, 3);
+
+      CHECK(stack_depth() == depth,
+            "a right click did not go back (menu depth %u, expected %u)",
+            (unsigned)stack_depth(), (unsigned)depth);
+
+      if (failures == had_back)
+         fprintf(stderr, "[pass] a right click goes back\n");
+   }
+}
+
+/* 5: a long press is not a click. */
+static void lane_long_press_is_not_a_click(void)
+{
+   unsigned had = failures;
+   int settings = entry_index("settings");
+   size_t depth = stack_depth();
+
+   if (settings < 0 || !point_at((unsigned)settings))
+   {
+      CHECK(false, "could not point the mouse at Settings");
+      return;
+   }
+
+   /* Well past MENU_INPUT_PRESS_TIME_LONG. */
+   click(false, 120);
+
+   CHECK(stack_depth() == depth,
+         "a press held for two seconds opened Settings like a click");
+
+   if (failures == had)
+      fprintf(stderr, "[pass] a long press is not a click\n");
+}
+
+static void lane_reenable_mouse(bool keep_held)
+{
+   settings_t *settings = config_get_ptr();
+   int row = entry_index("settings");
+   size_t depth = stack_depth();
+
+   if (row < 0 || !point_at(0) || !point_at((unsigned)row))
+   {
+      CHECK(false, "could not point the mouse at Settings before disabling it");
+      return;
+   }
+
+   held.left = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = false;
+   held.left = keep_held;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(4);
+   held.left = false;
+   frames(3);
+   CHECK(stack_depth() == depth, "re-enabling the mouse replayed an interrupted press");
+   if (keep_held)
+   {
+      settings->bools.menu_mouse_enable = false;
+      held.left = true;
+      frames(3);
+      settings->bools.menu_mouse_enable = true;
+      frames(4);
+      held.left = false;
+      frames(3);
+      CHECK(stack_depth() == depth,
+            "a left press begun while disabled opened Settings on resume");
+   }
+   if (stack_depth() == depth)
+   {
+      /* Changing the other device must not interrupt this click. */
+      bool touch = settings->bools.menu_pointer_enable;
+      held.left = true;
+      frames(3);
+      settings->bools.menu_pointer_enable = !touch;
+      frames(2);
+      held.left = false;
+      frames(10);
+      settings->bools.menu_pointer_enable = touch;
+      CHECK(stack_depth() == depth + 1, "first fresh click after re-enabling was lost");
+   }
+   if (stack_depth() > depth && keep_held)
+   {
+      settings->bools.menu_mouse_enable = false;
+      held.right = true;
+      frames(3);
+      settings->bools.menu_mouse_enable = true;
+      frames(4);
+      held.right = false;
+      frames(3);
+      CHECK(stack_depth() == depth + 1,
+            "a right press begun while disabled went back on resume");
+   }
+   if (stack_depth() > depth)
+      click(true, 3);
+   CHECK(stack_depth() == depth, "fresh right click did not go back after resume");
+}
+
+static void lane_reenable_touch(void)
+{
+   settings_t *settings = config_get_ptr();
+   int row = entry_index("settings");
+   size_t depth = stack_depth();
+   unsigned height = VIDEO_SCALE_H(disp_get_ptr()->framebuf_dims);
+   unsigned had = failures;
+
+   if (!height || row < 0 || !point_at(0) || !point_at((unsigned)row))
+   {
+      CHECK(false, "could not locate Settings for touchscreen input");
+      return;
+   }
+
+   /* Use the same row, in normalized touchscreen coordinates. */
+   held.touch_y = (int16_t)((int)(((unsigned)held.y * 65535 + height / 2) / height) - 32767);
+   frames(3);
+   held.touch = true;
+   frames(3);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN
+         && pointed_entry() == (unsigned)row, "touch did not reach Settings");
+   settings->bools.menu_pointer_enable = false;
+   frames(3);
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   held.touch = false;
+   frames(3);
+   CHECK(stack_depth() == depth, "an interrupted touch opened Settings");
+
+   held.touch = true;
+   frames(3);
+   settings->bools.menu_pointer_enable = false;
+   held.touch = false;
+   frames(3);
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   CHECK(stack_depth() == depth, "touch polling replayed a missed release");
+
+   held.touch = true;
+   frames(3);
+   held.x += 8;
+   frames(2);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN
+         && stack_depth() == depth, "mouse motion interrupted a held touch");
+   /* Move off the row on the exact frame the finger lifts. */
+   held.y = 0;
+   held.touch = false;
+   frames(1);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN,
+         "mouse motion took over the touch release frame");
+   frames(9);
+   CHECK(stack_depth() == depth + 1, "mouse motion redirected the tap on release");
+   if (stack_depth() > depth)
+      click(true, 3);
+   CHECK(point_at((unsigned)row), "mouse did not regain control after touch release");
+
+   /* A quick tap can last just one poll while the mouse moves. */
+   held.y = 0;
+   held.touch = true;
+   frames(1);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN,
+         "mouse motion masked the initial touch");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "mouse motion swallowed a quick tap");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* A contact that started on the previous screen must not
+    * turn into a second tap inside Settings. */
+   CHECK(point_at(0) && point_at((unsigned)row),
+         "could not point at Settings for mouse release");
+   held.left = true;
+   frames(3);
+   held.left = false;
+   held.touch = true;
+   frames(1);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_MOUSE,
+         "touch stole the mouse release");
+   frames(12);
+   CHECK(stack_depth() == depth + 1, "overlapping touch swallowed the mouse click");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "overlapping touch activated a second entry");
+   /* Back must not let a simultaneous touch reopen Settings. */
+   held.right = true;
+   held.touch = true;
+   frames(3);
+   held.right = false;
+   frames(8);
+   CHECK(stack_depth() == depth, "overlapping touch blocked right-click Back");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth, "lifting a finger reopened Settings after Back");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   held.touch = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = false;
+   frames(2);
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "disabling the mouse interrupted a valid tap");
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   /* Back can also arrive after the touchscreen began a tap. */
+   held.touch = true;
+   frames(3);
+   CHECK(menu_state_get_ptr()->input_state.pointer.flags & MENU_INP_PTR_FLG_PRESSED,
+         "touch was not held before Back");
+   click(true, 3);
+   CHECK(stack_depth() == depth, "an active touch interfered with Back");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth, "a cancelled touch reopened Settings");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* Wheel motion must not manufacture a finger lift. */
+   held.touch = true;
+   frames(3);
+   held.wheel_down = true;
+   frames(1);
+   held.wheel_down = false;
+   frames(3);
+   CHECK(menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN
+         && stack_depth() == depth, "wheel interrupted a held touch");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "wheel changed the touch destination");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* The mouse click has its own duration even if the finger
+    * has already been down long enough for a long press. */
+   CHECK(point_at(0) && point_at((unsigned)row), "could not target Settings after wheel input");
+   held.touch = true;
+   frames(120);
+   click(false, 3);
+   CHECK(stack_depth() == depth + 1, "mouse click inherited a long touch");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "touch release changed the mouse selection");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* Drag away from the mouse, then click before lifting the finger. */
+   CHECK(point_at(0) && point_at((unsigned)row),
+         "could not target Settings before touch drag");
+   held.touch = true;
+   frames(3);
+   held.touch_y = 16384;
+   frames(3);
+   CHECK(menu_state_get_ptr()->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED,
+         "finger movement did not start a drag");
+   held.left = true;
+   frames(2);
+   CHECK(!(menu_state_get_ptr()->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+         && pointed_entry() == (unsigned)row, "mouse inherited the touch drag");
+   held.left = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "mouse click after touch drag did not open Settings");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "lifting the drag changed the menu");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* Disable touch mid-drag while the mouse is still available. */
+   CHECK(point_at(0) && point_at((unsigned)row),
+         "could not target Settings before disabling touch");
+   held.touch = true;
+   frames(3);
+   held.touch_y = 0;
+   frames(3);
+   CHECK(menu_state_get_ptr()->input_state.pointer.flags & MENU_INP_PTR_FLG_DRAGGED,
+         "touch was not dragging before disabling input");
+   settings->bools.menu_pointer_enable = false;
+   frames(3);
+   CHECK(!(menu_state_get_ptr()->input_state.pointer.flags &
+            (MENU_INP_PTR_FLG_DRAGGED | MENU_INP_PTR_FLG_PRESSED))
+         && menu_state_get_ptr()->input_state.pointer.y_accel == 0.0f,
+         "disabled touchscreen retained drag state");
+   click(false, 3);
+   CHECK(stack_depth() == depth + 1, "interrupted drag blocked the next mouse click");
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "resuming touch replayed a cancelled drag");
+   if (stack_depth() > depth)
+      click(true, 3);
+   if (had == failures)
+      fprintf(stderr, "[pass] touchscreen taps survive independent mouse toggles\n");
+}
+
+static void lane_touch_after_mouse_drag(void)
+{
+   settings_t *settings = config_get_ptr();
+   menu_input_pointer_t *pointer = &menu_state_get_ptr()->input_state.pointer;
+   unsigned height = VIDEO_SCALE_H(disp_get_ptr()->framebuf_dims);
+   int row = entry_index("settings");
+   size_t depth = stack_depth();
+   unsigned had = failures;
+
+   if (!height || row < 0 || !point_at(0) || !point_at((unsigned)row))
+   {
+      CHECK(false, "could not target Settings before disabling the mouse");
+      return;
+   }
+
+   held.touch_y = (int16_t)((int)(((unsigned)held.y * 65535 + height / 2) / height) - 32767);
+   held.left = true;
+   frames(3);
+   held.y = (int16_t)(height * 3 / 4);
+   frames(3);
+   CHECK(pointer->flags & MENU_INP_PTR_FLG_DRAGGED, "mouse drag did not start");
+
+   /* Touch down on the same poll that stops reading the mouse. */
+   settings->bools.menu_mouse_enable = false;
+   held.touch = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN
+         && (pointer->flags & MENU_INP_PTR_FLG_PRESSED)
+         && !(pointer->flags & MENU_INP_PTR_FLG_DRAGGED)
+         && pointed_entry() == (unsigned)row, "touch inherited the mouse drag");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "interrupted mouse drag blocked the first tap");
+
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   held.left = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "resuming the mouse replayed a cancelled drag");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   /* A mouse button held across resume must not steal a touch. */
+   settings->bools.menu_mouse_enable = false;
+   held.left = true;
+   held.touch = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN
+         && (pointer->flags & MENU_INP_PTR_FLG_PRESSED),
+         "resumed mouse button stole an active touch");
+   held.left = false;
+   frames(3);
+   CHECK(stack_depth() == depth, "resumed mouse release ended a touch early");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "resuming the mouse swallowed the touch");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   settings->bools.menu_mouse_enable = false;
+   held.touch = true;
+   frames(3);
+   held.touch_y = 16384;
+   held.right = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   held.right = false;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN
+         && (pointer->flags & MENU_INP_PTR_FLG_DRAGGED),
+         "resumed mouse Back interrupted a touch drag");
+   held.touch = false;
+   frames(10);
+   CHECK(stack_depth() == depth, "resuming the mouse turned a drag into a tap");
+
+   /* A stationary mouse must not switch away from touch controls
+    * just because a button was down when polling resumed. */
+   settings->bools.menu_mouse_enable = false;
+   held.left = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN,
+         "ignored mouse button stole touch focus");
+   held.left = false;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN,
+         "ignored mouse release stole touch focus");
+
+   /* Movement while disabled is not a new mouse event on resume. */
+   settings->bools.menu_mouse_enable = false;
+   held.x -= 8;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_TOUCHSCREEN,
+         "mouse movement while disabled stole touch focus on resume");
+   held.x += 8;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_MOUSE,
+         "real mouse movement did not restore mouse focus");
+
+   /* Some drivers retain the last contact position after lift. */
+   settings->bools.menu_pointer_enable = false;
+   held.touch_y = -16384;
+   held.touch = true;
+   frames(3);
+   held.touch = false;
+   frames(3);
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_MOUSE && stack_depth() == depth,
+         "a completed touch while disabled stole mouse focus on resume");
+
+   /* A finger held across touch resume must not inhibit the mouse. */
+   CHECK(point_at(0) && point_at((unsigned)row),
+         "could not target Settings before touch resume");
+   settings->bools.menu_pointer_enable = false;
+   held.touch = true;
+   frames(3);
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   held.touch_y = 0;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_MOUSE && pointed_entry() == (unsigned)row,
+         "a held touch stole mouse focus on resume");
+   held.left = true;
+   frames(3);
+   CHECK(pointer->type == MENU_POINTER_MOUSE
+         && (pointer->flags & MENU_INP_PTR_FLG_PRESSED),
+         "resumed touch blocked mouse down");
+   held.left = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "resumed touch swallowed the mouse click");
+   held.touch = false;
+   frames(10);
+   CHECK(pointer->type == MENU_POINTER_MOUSE,
+         "lifting an ignored touch stole mouse focus");
+   CHECK(stack_depth() == depth + 1, "lifting a resumed touch changed the menu");
+   if (stack_depth() > depth)
+      click(true, 3);
+
+   settings->bools.menu_pointer_enable = false;
+   held.touch = true;
+   frames(3);
+   settings->bools.menu_pointer_enable = true;
+   frames(3);
+   held.left = true;
+   frames(3);
+   held.y = (int16_t)(height * 3 / 4);
+   frames(3);
+   CHECK(pointer->flags & MENU_INP_PTR_FLG_DRAGGED,
+         "resumed touch blocked a mouse drag");
+   held.touch = false;
+   held.left = false;
+   frames(10);
+   CHECK(stack_depth() == depth, "touch resume turned a mouse drag into a click");
+   if (had == failures)
+      fprintf(stderr, "[pass] touch takes over from a disabled mouse drag\n");
+}
+
+static void lane_resume_mouse_buttons(void)
+{
+   settings_t *settings = config_get_ptr();
+   int row = entry_index("settings");
+   size_t depth = stack_depth();
+   unsigned had = failures;
+
+   if (row < 0 || !point_at(0) || !point_at((unsigned)row))
+   {
+      CHECK(false, "could not target Settings before mouse button resume");
+      return;
+   }
+
+   /* Releasing one button must rearm only that button. The click
+    * helper releases both, so drive each edge independently here. */
+   settings->bools.menu_mouse_enable = false;
+   held.left = held.right = true;
+   frames(3);
+   settings->bools.menu_mouse_enable = true;
+   frames(3);
+   held.left = false;
+   frames(3);
+   CHECK(stack_depth() == depth, "an ignored left release opened Settings");
+   held.left = true;
+   frames(3);
+   held.left = false;
+   frames(10);
+   CHECK(stack_depth() == depth + 1, "held Back blocked a fresh left click");
+   held.right = false;
+   frames(3);
+   CHECK(stack_depth() == depth + 1, "an ignored right release closed Settings");
+
+   /* A wheel event during the gap must be discarded. A new notch
+    * on the first resumed poll must work even with both buttons down. */
+   if (stack_depth() == depth + 1)
+   {
+      size_t top = menu_state_get_ptr()->entries.begin;
+      settings->bools.menu_mouse_enable = false;
+      held.left = held.right = true;
+      held.wheel_down = true;
+      frames(3);
+      settings->bools.menu_mouse_enable = true;
+      frames(3);
+      CHECK(menu_state_get_ptr()->entries.begin == top,
+            "a disabled wheel notch scrolled Settings on resume");
+
+      settings->bools.menu_mouse_enable = false;
+      frames(3);
+      settings->bools.menu_mouse_enable = true;
+      check_settings_wheel();
+   }
+   held.right = false;
+   frames(3);
+   CHECK(stack_depth() == depth + 1, "resuming both buttons closed Settings");
+   held.right = true;
+   frames(3);
+   held.right = false;
+   frames(10);
+   CHECK(stack_depth() == depth, "held left button blocked a fresh Back");
+   held.left = false;
+   frames(3);
+   CHECK(stack_depth() == depth, "ignored left release reopened Settings");
+   if (had == failures)
+      fprintf(stderr, "[pass] mouse buttons resume independently\n");
+}
+
+static void lane_disable_during_drag(void)
+{
+   settings_t *settings = config_get_ptr();
+   menu_input_pointer_t *pointer = &menu_state_get_ptr()->input_state.pointer;
+   input_bits_t held = {0};
+   input_bits_t trigger = {0};
+   unsigned ok = settings->bools.input_menu_swap_ok_cancel_buttons
+         ? RETRO_DEVICE_ID_JOYPAD_B : RETRO_DEVICE_ID_JOYPAD_A;
+
+   menu_event(settings, &held, &trigger, false);
+   settings->bools.menu_mouse_enable = false;
+   menu_state_get_ptr()->input_pointer_hw_state.flags |= MENU_INP_PTR_FLG_PRESS_SELECT;
+   CHECK(menu_event(settings, &held, &trigger, false) != MENU_ACTION_OK,
+         "a stale pointer press activated an entry after disabling the mouse");
+   /* The next hardware poll still reports the interrupted press. */
+   settings->bools.menu_mouse_enable = true;
+   menu_state_get_ptr()->input_pointer_hw_state.flags |= MENU_INP_PTR_FLG_PRESS_SELECT;
+   CHECK(menu_event(settings, &held, &trigger, false) != MENU_ACTION_OK,
+         "a held mouse button generated OK when polling resumed");
+   settings->bools.menu_mouse_enable = false;
+   pointer->flags |= MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED;
+   pointer->y_accel = 6.0f;
+   BIT256_SET_PTR(&held, ok);
+   BIT256_SET_PTR(&trigger, ok);
+   CHECK(menu_event(settings, &held, &trigger, false) == MENU_ACTION_OK,
+         "a disabled pointer drag blocked controller OK");
+   CHECK(!(pointer->flags & (MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED))
+         && pointer->y_accel == 0.0f, "disabled pointer kept drag state");
+}
+
+int main(int argc, char *argv[])
+{
+   char cmd[700];
+   static char fixture_dir[512];
+   static char cfg_path[640];
+   char *rarch_argv[8];
+   int rarch_argc = 0;
+   FILE *cfg;
+
+   (void)argc; (void)argv;
+
+   snprintf(fixture_dir, sizeof(fixture_dir),
+         "/tmp/menu_mouse_%ld", (long)getpid());
+   snprintf(cmd, sizeof(cmd), "mkdir -p %s", fixture_dir);
+   if (system(cmd) != 0)
+      return 1;
+
+   rarch_argv[rarch_argc++] = (char*)"retroarch";
+   rarch_argv[rarch_argc++] = (char*)"--menu";
+   rarch_argv[rarch_argc++] = (char*)"--config";
+   rarch_argv[rarch_argc++] = cfg_path;
+
+   /* The prelude rarch_main() runs before main_init */
+   config_file_set_io_default(config_file_io_filestream());
+   rtime_init();
+   retroarch_config_init();
+   retroarch_ctl(RARCH_CTL_STATE_FREE, NULL);
+   frontend_driver_init_first(NULL);
+
+   snprintf(cfg_path, sizeof(cfg_path), "%s/harness.cfg", fixture_dir);
+   if (!(cfg = fopen(cfg_path, "wb")))
+      return 1;
+   fprintf(cfg, "video_driver = \"null\"\n");
+   fprintf(cfg, "audio_driver = \"null\"\n");
+   fprintf(cfg, "input_driver = \"null\"\n");
+   fprintf(cfg, "input_joypad_driver = \"null\"\n");
+   fprintf(cfg, "menu_driver = \"rgui\"\n");
+   fprintf(cfg, "video_threaded = \"false\"\n");
+   fprintf(cfg, "menu_mouse_enable = \"true\"\n");
+   fprintf(cfg, "menu_pointer_enable = \"false\"\n");
+   fclose(cfg);
+
+   if (!retroarch_main_init(rarch_argc, rarch_argv))
+   {
+      fprintf(stderr, "FAIL: retroarch_main_init failed\n");
+      return 1;
+   }
+
+   /* --menu brings the menu up on the first frames */
+   {
+      unsigned i;
+      for (i = 0; i < 10; i++)
+         runloop_iterate();
+   }
+
+   if (!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
+   {
+      fprintf(stderr, "FAIL: the menu is not up\n");
+      return 1;
+   }
+
+   scripted_install();
+
+   lane_pointer_moves();
+   lane_click_wheel_and_back();
+   lane_long_press_is_not_a_click();
+   lane_reenable_mouse(false);
+   lane_reenable_mouse(true);
+   config_get_ptr()->bools.menu_pointer_enable = true;
+   lane_reenable_mouse(false);
+   lane_reenable_mouse(true);
+   lane_reenable_touch();
+   lane_touch_after_mouse_drag();
+   lane_resume_mouse_buttons();
+   config_get_ptr()->bools.menu_pointer_enable = false;
+   lane_disable_during_drag();
+
+   snprintf(cmd, sizeof(cmd), "rm -rf %s", fixture_dir);
+   if (system(cmd) != 0) { }
+
+   if (failures)
+   {
+      fprintf(stderr, "FAIL menu_mouse_click_test: %u failures\n",
+            failures);
+      return 1;
+   }
+   fprintf(stderr, "PASS menu_mouse_click_test\n");
+   return 0;
+}

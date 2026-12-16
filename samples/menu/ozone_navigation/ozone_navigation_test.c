@@ -1,0 +1,1003 @@
+/* Exercises the shipping footer layout and pointer dispatch.
+ * Build RetroArch without Qt, then run ./build.sh from this directory. */
+#include "../../../menu/drivers/ozone.c"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+static unsigned failures;
+static bool metadata_prefix_drawn;
+static unsigned metadata_draw_count;
+
+static void check_metadata_draw(void *data, const char *text, size_t text_len,
+      const struct font_params *params, void *font)
+{
+   (void)data;
+   (void)text_len;
+   (void)params;
+   (void)font;
+   metadata_draw_count++;
+   metadata_prefix_drawn = string_is_equal(text, "Core:\nDemo Emulator");
+}
+
+#define CHECK(condition, message) \
+   do { \
+      if (!(condition)) \
+      { \
+         fprintf(stderr, "FAIL line %u: %s\n", __LINE__, message); \
+         failures++; \
+      } \
+   } while (0)
+
+static void check_footer(ozone_handle_t *ozone, unsigned width,
+      float scale, bool swap)
+{
+   ozone_footer_label_t *labels[] = {
+      &ozone->footer_labels.ok, &ozone->footer_labels.back,
+      &ozone->footer_labels.resume, &ozone->footer_labels.search,
+      &ozone->footer_labels.cycle_thumbnails,
+      &ozone->footer_labels.random_select,
+      &ozone->footer_labels.clear_setting,
+      &ozone->footer_labels.delete_state, &ozone->footer_labels.scan,
+      &ozone->footer_labels.combo_right, &ozone->footer_labels.combo_left,
+      &ozone->footer_labels.reset_to_default, &ozone->footer_labels.help,
+      &ozone->footer_labels.fullscreen_thumbnails,
+      &ozone->footer_labels.manage, &ozone->footer_labels.metadata_override
+   };
+   const enum menu_action actions[] = {
+      MENU_ACTION_OK, MENU_ACTION_CANCEL, MENU_ACTION_RESUME,
+      MENU_ACTION_SEARCH, MENU_ACTION_SEARCH, MENU_ACTION_SCAN,
+      MENU_ACTION_SCAN, MENU_ACTION_SCAN, MENU_ACTION_SCAN,
+      MENU_ACTION_RIGHT, MENU_ACTION_LEFT, MENU_ACTION_START,
+      MENU_ACTION_INFO, MENU_ACTION_START, MENU_ACTION_START, MENU_ACTION_INFO
+   };
+   float ok_x, back_x;
+   size_t i, j;
+
+   ozone->last_scale_factor = scale;
+   for (i = 0; i < ARRAY_SIZE(labels); i++)
+   {
+      labels[i]->width = (i == 2) ? 0 : (int)(60 * scale);
+      labels[i]->show = true;
+   }
+   ozone_layout_footer(ozone, width, 40 * scale, 35 * scale,
+         1.6f * scale, 51 * scale, swap);
+   ok_x   = ozone->footer_labels.ok.x;
+   back_x = ozone->footer_labels.back.x;
+
+   for (i = 0; i < ARRAY_SIZE(labels); i++)
+   {
+      float end;
+      if (!labels[i]->show)
+         continue;
+      end = labels[i]->x + (i < 2
+            ? MIN(labels[i]->width, ozone->footer_labels.primary_width)
+            : labels[i]->width) + 36.6f * scale;
+      CHECK(labels[i]->x >= 40 * scale, "hint extends past left margin");
+      CHECK(end <= width - 40 * scale + 0.1f,
+            "hint extends past right margin");
+      CHECK(ozone_footer_action(ozone, (unsigned)(labels[i]->x + 5 * scale))
+            == actions[i], "visible hint dispatches the wrong action");
+      for (j = i + 1; j < ARRAY_SIZE(labels); j++)
+         if (labels[j]->show)
+            CHECK(end <= labels[j]->x || labels[j]->x
+                  + (j < 2 ? MIN(labels[j]->width, ozone->footer_labels.primary_width)
+                        : labels[j]->width) + 36.6f * scale <= labels[i]->x,
+                  "visible hints overlap");
+   }
+   CHECK(ozone->footer_labels.combo_left.show
+         == ozone->footer_labels.combo_right.show,
+         "combination controls are only partly visible");
+   CHECK(ozone_footer_action(ozone, 0) == MENU_ACTION_NOOP,
+         "left margin triggers an action");
+   CHECK(ozone_footer_action(ozone, width - 1) == MENU_ACTION_NOOP,
+         "right margin triggers an action");
+   CHECK(ozone_footer_action(ozone, (unsigned)(ok_x - 2 * scale))
+         == MENU_ACTION_NOOP, "gap beside OK triggers an action");
+
+   ozone->footer_labels.resume.show = false;
+   ozone_layout_footer(ozone, width, 40 * scale, 35 * scale,
+         1.6f * scale, 51 * scale, swap);
+   CHECK(ozone->footer_labels.ok.x == ok_x,
+         "OK moves when Resume disappears");
+   CHECK(ozone->footer_labels.back.x == back_x,
+         "Back moves when Resume disappears");
+   CHECK(swap ? back_x > ok_x : ok_x > back_x,
+         "OK/Back swap preference is ignored");
+
+   /* Metadata remains independently clickable if its thumbnail hint
+    * is absent. Hidden labels must never expand hit areas. */
+   for (i = 2; i < ARRAY_SIZE(labels); i++)
+      labels[i]->show = false;
+   ozone->footer_labels.metadata_override.show = true;
+   ozone_layout_footer(ozone, width, 40 * scale, 35 * scale,
+         1.6f * scale, 51 * scale, swap);
+   if (ozone->footer_labels.metadata_override.show)
+      CHECK(ozone_footer_action(ozone, (unsigned)
+               (ozone->footer_labels.metadata_override.x + 5 * scale))
+            == MENU_ACTION_INFO, "metadata depends on thumbnail hint");
+
+   /* A long translation is omitted without moving primary controls. */
+   ozone->footer_labels.search.show = true;
+   ozone->footer_labels.search.width = (int)width;
+   ozone_layout_footer(ozone, width, 40 * scale, 35 * scale,
+         1.6f * scale, 51 * scale, swap);
+   CHECK(!ozone->footer_labels.search.show, "overwide hint is still drawn");
+   CHECK(ozone->footer_labels.ok.x == ok_x,
+         "long translation moves OK");
+   CHECK(ozone->footer_labels.back.x == back_x,
+         "long translation moves Back");
+}
+
+static void check_columns(ozone_handle_t *ozone)
+{
+   ozone->fonts.sidebar.line_height = 24;
+   ozone->dimensions.sidebar_entry_height = 44;
+   ozone->fonts.title.line_height = 24;
+   ozone->dimensions.header_height = 44;
+   ozone->fonts.entries_label.glyph_width = 18;
+   ozone->dimensions.entry_padding_horizontal_half = 40;
+   ozone->dimensions.entry_icon_size = 46;
+   ozone->dimensions.entry_icon_padding = 15;
+   ozone->dimensions.sidebar_entry_icon_padding = 15;
+   ozone->dimensions.sidebar_width_normal = 408;
+   ozone->dimensions.sidebar_width_collapsed = 156;
+   ozone->dimensions.thumbnail_bar_width = 377;
+   ozone_fit_columns(ozone, 1280);
+   CHECK(!ozone->compact_sidebar, "wide window unnecessarily collapses sidebar");
+   CHECK(!ozone->hide_thumbnail_bar, "wide window loses artwork");
+   CHECK(ozone->dimensions.sidebar_entry_height == 44,
+         "normal sidebar text changes the standard row spacing");
+   CHECK(ozone->dimensions.header_height == 44,
+         "normal title text changes the standard header height");
+   ozone_fit_columns(ozone, 720);
+   CHECK(ozone->compact_sidebar, "narrow window keeps oversized sidebar");
+   CHECK(720 - 156 - ozone->dimensions.thumbnail_bar_width >= 429,
+         "artwork squeezes the minimum readable list width");
+   CHECK(!ozone->hide_thumbnail_bar, "usable narrow artwork is hidden");
+   ozone->fonts.entries_label.glyph_width = 36;
+   ozone->fonts.entries_label.line_height = 56;
+   ozone->fonts.sidebar.line_height = 56;
+   ozone->fonts.title.line_height = 56;
+   ozone->dimensions.spacer_5px = 5;
+   ozone_fit_columns(ozone, 720);
+   CHECK(ozone->hide_thumbnail_bar, "large type leaves an unusable artwork sliver");
+   CHECK(ozone->dimensions.entry_height >= 66,
+         "large type overlaps adjacent rows");
+   CHECK(ozone->dimensions.sidebar_entry_height >= 66,
+         "large sidebar type overlaps adjacent categories");
+   CHECK(ozone->dimensions.header_height >= 66,
+         "large title text exceeds the header bounds");
+   ozone->flags = 0;
+   CHECK(ozone_want_collapse(ozone, false, false),
+         "compact navigation does not collapse the sidebar");
+   ozone->flags = OZONE_FLAG_CURSOR_IN_SIDEBAR;
+   CHECK(!ozone_want_collapse(ozone, false, false),
+         "sidebar labels remain hidden while choosing a category");
+   ozone->fonts.entries_label.glyph_width = 18;
+   ozone->dimensions.thumbnail_bar_width = 377;
+   ozone_fit_columns(ozone, 1280);
+   CHECK(!ozone->hide_thumbnail_bar && !ozone->compact_sidebar,
+         "wide layout does not recover after resizing");
+}
+
+static void check_motion(ozone_handle_t *ozone)
+{
+   ozone->reduce_motion = true;
+   ozone->theme = &ozone_theme_dark;
+   ozone_restart_cursor_animation(ozone);
+   CHECK(ozone->theme_dynamic.cursor_border[0]
+         == ozone->theme->cursor_border_0[0], "static focus color is lost");
+   ozone->flags2 = 0;
+   ozone_start_cursor_wiggle(ozone, MENU_ACTION_DOWN);
+   CHECK(!(ozone->flags2 & OZONE_FLAG2_CURSOR_WIGGLING),
+         "reduced motion starts a boundary wiggle");
+   ozone->animations.list_alpha = 0.0f;
+   ozone->flags |= OZONE_FLAG_DRAW_OLD_LIST;
+   ozone_animation_list_alpha(ozone, true);
+   CHECK(ozone->animations.list_alpha == 1.0f,
+         "reduced motion queues a list fade");
+   CHECK(!(ozone->flags & OZONE_FLAG_DRAW_OLD_LIST),
+         "instant navigation retains the outgoing list");
+   CHECK(ozone->animations.cursor_alpha == 1.0f,
+         "instant navigation hides focus");
+}
+
+static void check_confirmation(ozone_handle_t *ozone)
+{
+   file_list_t list;
+   struct item_file item;
+   menu_file_list_cbs_t cbs;
+   unsigned swap, kind;
+   float ok_x, back_x;
+   memset(&list, 0, sizeof(list));
+   memset(&item, 0, sizeof(item));
+   memset(&cbs, 0, sizeof(cbs));
+   list.list = &item;
+   list.size = 1;
+   item.actiondata = &cbs;
+   ozone->flags = 0;
+   ozone->flags2 = 0;
+   CHECK(ozone_confirm_for_selection(ozone, NULL, 0, OZONE_CONFIRM_OPTIONS, false)
+         == OZONE_CONFIRM_OK, "empty selection has a misleading verb");
+   item.type = FILE_TYPE_DIRECTORY;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_OPTIONS, false)
+         == OZONE_CONFIRM_OPEN, "directory confirmation does not say Open");
+   item.type = FILE_TYPE_RPL_ENTRY;
+   ozone->flags = OZONE_FLAG_IS_PLAYLIST;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_OPTIONS, false)
+         == OZONE_CONFIRM_OPTIONS, "playlist options are presented as launch");
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RUN, false)
+         == OZONE_CONFIRM_RUN, "single-click launch does not say Run");
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RESUME, false)
+         == OZONE_CONFIRM_RESUME, "current content is presented as a fresh launch");
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RUN, true)
+         == OZONE_CONFIRM_OPEN, "media preview is presented as game launch");
+   ozone->flags2 = OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RUN, false)
+         == OZONE_CONFIRM_OK, "fullscreen viewer advertises game launch");
+   ozone->flags2 = 0;
+   ozone->flags = OZONE_FLAG_CURSOR_IN_SIDEBAR;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RUN, false)
+         == OZONE_CONFIRM_OPEN, "category confirmation is presented as launch");
+   ozone->flags |= OZONE_FLAG_EMPTY_PLAYLIST;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_RUN, false)
+         == OZONE_CONFIRM_OK, "empty category advertises an unavailable action");
+   ozone->flags = 0;
+   item.type = FILE_TYPE_PLAIN;
+   cbs.enum_idx = MENU_ENUM_LABEL_RESUME_CONTENT;
+   CHECK(ozone_confirm_for_selection(ozone, &list, 0, OZONE_CONFIRM_OPTIONS, false)
+         == OZONE_CONFIRM_RESUME, "Resume entry has the wrong confirmation");
+   CHECK(ozone_confirm_for_selection(ozone, &list, 2, OZONE_CONFIRM_OPTIONS, false)
+         == OZONE_CONFIRM_OK, "stale selection reads an entry past the list");
+
+   ozone->last_scale_factor = 1.0f;
+   ozone->footer_labels.ok.width = 100;
+   ozone->footer_labels.back.width = 60;
+   for (kind = 0; kind < OZONE_CONFIRM_LAST; kind++)
+      ozone->footer_labels.confirm[kind].width = 20 + kind * 20;
+   for (swap = 0; swap < 2; swap++)
+   {
+      ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0);
+      ok_x = ozone->footer_labels.ok.x;
+      back_x = ozone->footer_labels.back.x;
+      for (kind = 0; kind < OZONE_CONFIRM_LAST; kind++)
+      {
+         ozone->confirm_action = (enum ozone_confirm_action)kind;
+         ozone_layout_footer(ozone, 1280, 40, 35, 1.6f, 51, swap != 0);
+         CHECK(ozone->footer_labels.ok.x == ok_x
+               && ozone->footer_labels.back.x == back_x,
+               "changing the action verb moves primary controls");
+         CHECK(ozone_footer_action(ozone, (unsigned)(ok_x + 5)) == MENU_ACTION_OK,
+               "changing the action verb changes pointer dispatch");
+      }
+      ozone->confirm_action = OZONE_CONFIRM_OK;
+      CHECK(ozone_footer_action(ozone, (unsigned)(ok_x + 62)) == MENU_ACTION_NOOP,
+            "reserved space beyond a short label triggers confirmation");
+   }
+}
+
+static void check_cover_sublabel(void)
+{
+   ozone_cover_t cover;
+   struct playlist_entry entry;
+   char long_name[384];
+   memset(&cover, 0, sizeof(cover));
+   memset(&entry, 0, sizeof(entry));
+   entry.db_name = (char*)"Nintendo - Test.lpl";
+   entry.core_name = (char*)"DETECT";
+   entry.core_path = (char*)"DETECT";
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(string_is_equal(cover.sublabel, "Nintendo - Test"),
+         "system subtitle exposes the playlist extension or autodetect marker");
+   ozone_cover_sublabel(&cover, &entry, true, "/cores/default.so", "Playlist Core");
+   CHECK(strstr(cover.sublabel, "Playlist Core") != NULL,
+         "inherited playlist core is missing from the subtitle");
+   CHECK(ozone_count_lines(cover.sublabel) == 2,
+         "inherited core displaces the system subtitle");
+   ozone_cover_sublabel(&cover, &entry, true, "DETECT", "Playlist Core");
+   CHECK(string_is_equal(cover.sublabel, "Nintendo - Test"),
+         "unresolved default core is advertised as assigned");
+   ozone_cover_sublabel(&cover, &entry, true, "/cores/default.so", "DETECT");
+   CHECK(string_is_equal(cover.sublabel, "Nintendo - Test"),
+         "default core name exposes the autodetect marker");
+   entry.core_name = (char*)"Fixture Core";
+   entry.core_path = (char*)"/cores/fixture.so";
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(strstr(cover.sublabel, "Fixture Core") != NULL,
+         "assigned core is missing from the subtitle");
+   CHECK(ozone_count_lines(cover.sublabel) == 2,
+         "system and core do not have separate lines");
+   ozone_cover_sublabel(&cover, &entry, true, "/cores/default.so", "Playlist Core");
+   CHECK(strstr(cover.sublabel, "Fixture Core") != NULL
+         && strstr(cover.sublabel, "Playlist Core") == NULL,
+         "playlist default overrides an explicit game core");
+   ozone_cover_sublabel(&cover, &entry, false, "/cores/default.so", "Playlist Core");
+   CHECK(!*cover.sublabel, "disabled sublabels retain cached text");
+   ozone_cover_sublabel(&cover, NULL, true, NULL, NULL);
+   CHECK(!*cover.sublabel, "missing playlist entry retains cached text");
+   entry.db_name = NULL;
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(*cover.sublabel && *cover.sublabel != '\n',
+         "core-only subtitle has an empty first line");
+   memset(long_name, 'A', sizeof(long_name) - 1);
+   long_name[sizeof(long_name) - 1] = '\0';
+   entry.core_name = long_name;
+   entry.db_name = (char*)"Nintendo - Test.lpl";
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(strstr(cover.sublabel, "\nNintendo - Test") != NULL,
+         "a long core name displaces the system metadata line");
+   {
+      size_t i;
+      const char *line;
+      for (i = 0; i + 2 < sizeof(long_name); i += 2)
+      {
+         long_name[i] = '\xc3';
+         long_name[i + 1] = '\xa9';
+      }
+      long_name[i] = '\0';
+      ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+      line = strchr(cover.sublabel, '\n');
+      CHECK(line && line > cover.sublabel + 1
+            && (unsigned char)line[-2] == 0xc3 && (unsigned char)line[-1] == 0xa9,
+            "bounded core metadata splits a UTF-8 character");
+   }
+   entry.db_name = long_name;
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(strlen(cover.sublabel) < sizeof(cover.sublabel),
+         "long playlist metadata is not bounded");
+   memset(long_name, 'A', sizeof(long_name) - 1);
+   memcpy(long_name, "Nintendo.Test ", 14);
+   strlcpy(long_name + sizeof(long_name) - 5, ".lpl", 5);
+   entry.core_name = (char*)"Fixture Core";
+   ozone_cover_sublabel(&cover, &entry, true, NULL, NULL);
+   CHECK(strstr(cover.sublabel, "\nNintendo.Test ") != NULL,
+         "truncating a long system name removes its internal punctuation");
+}
+
+static void check_cover_wrap(ozone_handle_t *ozone)
+{
+   unsigned lines;
+   ozone->word_wrap = word_wrap;
+   ozone->fonts.entries_sublabel.glyph_width = 10;
+   ozone->fonts.entries_sublabel.wideglyph_width = 100;
+   lines = ozone_cover_wrap_sublabel(ozone,
+         "Core: An Emulator With a Long Descriptive Name\nLong System Name", 80);
+   CHECK(lines <= 2 && ozone_count_lines(ozone->draw_entry.wrapped_sublabel_str) <= 2,
+         "embedded newlines exceed the metadata line limit");
+   CHECK(strstr(ozone->draw_entry.wrapped_sublabel_str, "\nLong System Name") != NULL,
+         "wrapping the core consumes the system metadata line");
+   CHECK(strncmp(ozone->draw_entry.wrapped_sublabel_str, "Core:", 5) == 0,
+         "wrapping discards the associated core first");
+   lines = ozone_cover_wrap_sublabel(ozone,
+         "Core: An Emulator With a Long Descriptive Name", 80);
+   CHECK(lines <= 2 && strstr(ozone->draw_entry.wrapped_sublabel_str, "...") != NULL,
+         "a single metadata field no longer wraps with a continuation marker");
+   CHECK(ozone_cover_wrap_sublabel(ozone, "Core: Test", 5) == 0,
+         "metadata is shown when a glyph cannot fit");
+   CHECK(!*ozone->draw_entry.wrapped_sublabel_str,
+         "narrow metadata retains an old wrapped block");
+   ozone->fonts.entries_sublabel.glyph_width = 0;
+   CHECK(ozone_cover_wrap_sublabel(ozone, "Core: Test", 80) == 0,
+         "missing glyph metrics enter the wrapping path");
+}
+
+static void check_metadata_clip(ozone_handle_t *ozone)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   const video_poke_interface_t *saved_poke = video_st->poke;
+   video_poke_interface_t poke;
+   char text[] = "Core:\nDemo Emulator\nMore Details\nFinal Line";
+   unsigned y = 100;
+   memset(ozone, 0, sizeof(*ozone));
+   memset(&poke, 0, sizeof(poke));
+   poke.set_osd_msg = check_metadata_draw;
+   video_st->poke = &poke;
+   ozone->fonts.footer.line_height = 20;
+   ozone->dimensions.footer_height = 20;
+   metadata_prefix_drawn = false;
+   metadata_draw_count = 0;
+   ozone_content_metadata_line(VIDEO_SCALE_PACK(320, 160), ozone,
+         &y, 10, text, 0xffffffff, 4);
+   CHECK(metadata_prefix_drawn, "an oversized metadata block hides lines that fit");
+   CHECK(string_is_equal(text, "Core:\nDemo Emulator\nMore Details\nFinal Line"),
+         "metadata clipping changes its cached source text");
+   CHECK(y == 150, "clipped metadata does not advance past its visible lines");
+   metadata_prefix_drawn = false;
+   ozone_content_metadata_line(VIDEO_SCALE_PACK(320, 160), ozone,
+         &y, 10, text, 0xffffffff, 4);
+   CHECK(!metadata_prefix_drawn && metadata_draw_count == 1 && y == 150,
+         "metadata extends into the footer after its visible lines");
+   y = 100;
+   ozone_content_metadata_line(VIDEO_SCALE_PACK(320, 240), ozone,
+         &y, 10, text, 0xffffffff, 4);
+   CHECK(metadata_draw_count == 2 && y == 190,
+         "metadata that fits changes its normal spacing");
+   y = 0;
+   ozone_content_metadata_line(VIDEO_SCALE_PACK(320, 10), ozone,
+         &y, 10, text, 0xffffffff, 4);
+   CHECK(metadata_draw_count == 2 && !y,
+         "a footer taller than the window exposes metadata outside the panel");
+   video_st->poke = saved_poke;
+}
+
+static void check_more(ozone_handle_t *ozone)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   size_t i;
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->last_scale_factor = 1;
+   ozone->last_dims = VIDEO_SCALE_PACK(640, 480);
+   ozone->dimensions.header_height = 80;
+   ozone->dimensions.footer_height = 80;
+   ozone->dimensions.entry_icon_padding = 15;
+   ozone->fonts.footer.line_height = 30;
+   ozone->fonts.entries_label.line_height = 30;
+   ozone->footer_labels.ok.width = 60;
+   ozone->footer_labels.back.width = 60;
+   ozone->footer_labels.more.width = 60;
+   ozone->footer_labels.search.show = true;
+   ozone->footer_labels.search.width = 1000;
+   ozone->footer_labels.search.str = "Search";
+   ozone->footer_labels.help.show = true;
+   ozone->footer_labels.help.width = 1000;
+   ozone->footer_labels.help.str = "Info";
+   ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, false);
+   CHECK(ozone->footer_labels.more.show && ozone->more_count == 2,
+         "overflow actions are not reachable through More");
+   CHECK(ozone->more_items[0].action == MENU_ACTION_SEARCH
+         && ozone->more_items[1].action == MENU_ACTION_INFO,
+         "overflow actions do not retain their bindings");
+   CHECK(ozone_more_geometry(ozone, ozone->last_dims)
+         && ozone->more_width == 610,
+         "long overflow labels do not use the available window width");
+   CHECK(ozone_more_geometry(ozone, VIDEO_SCALE_PACK(1920, 480))
+         && ozone->more_width == 1030,
+         "overflow panel does not fit its labels within their padding");
+   CHECK(ozone->footer_labels.more.x + 96.6f <= ozone->footer_labels.back.x,
+         "More overlaps Back");
+   ozone->more_count = 14;
+   ozone->more_selection = 13;
+   CHECK(ozone_more_geometry(ozone, ozone->last_dims), "panel does not fit");
+   CHECK(ozone->more_first + ozone->more_rows == 14,
+         "selected last action is outside the viewport");
+   CHECK(ozone->more_y >= 80 && ozone->more_y + ozone->more_height <= 400,
+         "panel extends over header or footer");
+   CHECK(ozone_more_pointer_index(ozone, ozone->more_x + 20,
+            ozone->more_y + ozone->more_header_height + 1) == ozone->more_first,
+         "pointer ignores the scrolled first action");
+   CHECK(ozone_more_pointer_index(ozone, ozone->more_x + 20,
+            ozone->more_y + 1) == OZONE_ENTRY_NONE,
+         "panel title dispatches an action");
+   CHECK(ozone_more_geometry(ozone, VIDEO_SCALE_PACK(640, 720)),
+         "growing panel does not fit");
+   CHECK(ozone->more_first + ozone->more_rows == ozone->more_count,
+         "growing viewport leaves blank rows below the last action");
+   CHECK(ozone_more_geometry(ozone, ozone->last_dims), "shrinking panel does not fit");
+   ozone->more_open = true;
+   ozone->flags2 |= OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS;
+   CHECK(ozone_wheel_scroll(ozone, -2147483647) && !ozone->more_selection,
+         "fullscreen wheel bypasses panel or fails to clamp");
+   CHECK(ozone_wheel_scroll(ozone, 2147483647) && ozone->more_selection == 13,
+         "large wheel movement fails to clamp");
+   CHECK(!ozone->wheel_notches, "panel scroll reaches underlying list");
+   ozone->more_count = 0;
+   CHECK(ozone_wheel_scroll(ozone, 1) && !ozone->more_open,
+         "empty panel scroll underflows");
+   /* Missing/changing menu context must consume confirmation. */
+   ozone->more_open = true;
+   CHECK(ozone_more_input(ozone, menu_st, MENU_ACTION_OK) == MENU_ACTION_NOOP
+         && !ozone->more_open, "stale context dispatches an action");
+   ozone->more_count = 14;
+   ozone->last_dims = VIDEO_SCALE_PACK(320, 160);
+   CHECK(ozone_more_geometry(ozone, ozone->last_dims),
+         "header and footer reservations block a panel that fits the window");
+   CHECK(ozone->more_rows == 1 && ozone->more_y >= 15
+         && ozone->more_y + ozone->more_height <= 145,
+         "short-window panel is not fully visible with its margins");
+   CHECK(ozone_more_pointer_index(ozone, ozone->more_x + 20,
+            ozone->more_y + ozone->more_header_height + 1) == ozone->more_selection,
+         "short-window pointer does not reach the visible selected action");
+   CHECK(!ozone_more_geometry(ozone, VIDEO_SCALE_PACK(320, 100)),
+         "panel opens without room for one row");
+   for (i = 0; i < 14; i++)
+      ozone->more_items[i].label = NULL;
+}
+
+static void check_header_ticker(ozone_handle_t *ozone)
+{
+   gfx_animation_t *p_anim = anim_get_ptr();
+   uint64_t saved_idx = p_anim->ticker_idx;
+   uint64_t saved_pixel_idx = p_anim->ticker_pixel_idx;
+   gfx_animation_ctx_ticker_t plain;
+   char source[NAME_MAX_LENGTH] = "Home Console Games and Extended Library";
+   char text[64];
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->fonts.title.glyph_width = 8;
+   p_anim->ticker_idx = 1000;
+   p_anim->ticker_pixel_idx = 10000;
+   plain.idx = ozone_header_ticker_index(ozone, p_anim, source, 80, false);
+   plain.type_enum = TICKER_TYPE_LOOP;
+   plain.spacer = NULL;
+   plain.selected = true;
+   plain.len = 10;
+   plain.str = source;
+   plain.s = text;
+   plain.s_len = sizeof(text);
+   gfx_animation_ticker(&plain);
+   CHECK(strncmp(text, "Home Conso", 10) == 0,
+         "new header text does not start at its beginning");
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 80, true),
+         "new header pixel ticker retains a shared scroll phase");
+   p_anim->ticker_idx++;
+   p_anim->ticker_pixel_idx += 8;
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 80, false)
+         && !ozone_header_ticker_index(ozone, p_anim, source, 80, true),
+         "new header text moves before its beginning can be read");
+   p_anim->ticker_idx += 3;
+   p_anim->ticker_pixel_idx += 24;
+   CHECK(ozone_header_ticker_index(ozone, p_anim, source, 80, false) == 2
+         && ozone_header_ticker_index(ozone, p_anim, source, 80, true) == 16,
+         "unchanged header text does not continue scrolling");
+   strlcpy(source, "Other Console Games and Extended Library", sizeof(source));
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 80, false)
+         && !ozone_header_ticker_index(ozone, p_anim, source, 80, true),
+         "rewriting the same title buffer keeps its previous scroll phase");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 96, false),
+         "changing header width keeps an old scroll phase");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   ozone->fonts.title.glyph_width = 12;
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 96, true),
+         "changing header font size keeps an old scroll phase");
+   ozone->header_ticker.valid = false;
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 48;
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 96, false),
+         "revealing a covered header keeps its previous scroll phase");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 48;
+   ozone->context_generation++;
+   CHECK(!ozone_header_ticker_index(ozone, p_anim, source, 96, false)
+         && !ozone_header_ticker_index(ozone, p_anim, source, 96, true),
+         "a restored video context keeps an old header scroll phase");
+   CHECK(p_anim->ticker_idx == 1020 && p_anim->ticker_pixel_idx == 10192,
+         "header text resets shared ticker counters");
+   p_anim->ticker_idx = saved_idx;
+   p_anim->ticker_pixel_idx = saved_pixel_idx;
+}
+
+static void check_sidebar_ticker(ozone_handle_t *ozone)
+{
+   gfx_animation_t *p_anim = anim_get_ptr();
+   uint64_t saved_idx = p_anim->ticker_idx;
+   uint64_t saved_pixel_idx = p_anim->ticker_pixel_idx;
+   unsigned dims = VIDEO_SCALE_PACK(640, 480);
+   gfx_animation_ctx_ticker_t plain;
+   char text[64];
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->flags = OZONE_FLAG_CURSOR_IN_SIDEBAR;
+   ozone->fonts.sidebar.glyph_width = 8;
+   p_anim->ticker_idx = 1000;
+   p_anim->ticker_pixel_idx = 10000;
+   plain.idx = ozone_sidebar_ticker_index(ozone, p_anim, dims, false);
+   plain.type_enum = TICKER_TYPE_LOOP;
+   plain.spacer = NULL;
+   plain.selected = true;
+   plain.len = 8;
+   plain.str = "Home Console Games and Extended Library";
+   plain.s = text;
+   plain.s_len = sizeof(text);
+   gfx_animation_ticker(&plain);
+   CHECK(strncmp(text, "Home Con", 8) == 0,
+         "new sidebar focus does not start at the label beginning");
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, true),
+         "new sidebar pixel ticker retains a shared scroll phase");
+   p_anim->ticker_idx++;
+   p_anim->ticker_pixel_idx += 8;
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, false)
+         && !ozone_sidebar_ticker_index(ozone, p_anim, dims, true),
+         "sidebar label moves before its beginning can be read");
+   p_anim->ticker_idx += 3;
+   p_anim->ticker_pixel_idx += 24;
+   CHECK(ozone_sidebar_ticker_index(ozone, p_anim, dims, false) == 2
+         && ozone_sidebar_ticker_index(ozone, p_anim, dims, true) == 16,
+         "stable sidebar focus does not continue scrolling");
+   ozone->categories_selection_ptr++;
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, false),
+         "changing sidebar category keeps an old scroll position");
+   ozone->flags &= ~OZONE_FLAG_CURSOR_IN_SIDEBAR;
+   ozone_sidebar_ticker_index(ozone, p_anim, dims, false);
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   ozone->flags |= OZONE_FLAG_CURSOR_IN_SIDEBAR;
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, false)
+         && !ozone_sidebar_ticker_index(ozone, p_anim, dims, true),
+         "returning to the sidebar keeps an old scroll position");
+   CHECK(p_anim->ticker_idx == 1008 && p_anim->ticker_pixel_idx == 10064,
+         "sidebar focus resets shared ticker counters");
+   ozone->more_open = true;
+   ozone_sidebar_ticker_index(ozone, p_anim, dims, false);
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   ozone->more_open = false;
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, false),
+         "closing More keeps a sidebar label's covered scroll phase");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   dims = VIDEO_SCALE_PACK(700, 480);
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, true),
+         "resizing the sidebar keeps an old label scroll phase");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   ozone->fonts.sidebar.glyph_width = 12;
+   CHECK(!ozone_sidebar_ticker_index(ozone, p_anim, dims, false),
+         "changing sidebar font size keeps an old label scroll phase");
+   p_anim->ticker_idx = saved_idx;
+   p_anim->ticker_pixel_idx = saved_pixel_idx;
+}
+
+static void check_more_ticker(ozone_handle_t *ozone)
+{
+   gfx_animation_t *p_anim = anim_get_ptr();
+   uint64_t saved_idx = p_anim->ticker_idx;
+   uint64_t saved_pixel_idx = p_anim->ticker_pixel_idx;
+   gfx_animation_ctx_ticker_t plain;
+   gfx_animation_ctx_ticker_smooth_t smooth;
+   char text[64];
+   unsigned offset = 0;
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->more_ticker_selection = OZONE_ENTRY_NONE;
+   ozone->fonts.footer.glyph_width = 8;
+   p_anim->ticker_idx = 1000;
+   p_anim->ticker_pixel_idx = 10000;
+   plain.idx = ozone_more_ticker_index(ozone, p_anim, false);
+   plain.type_enum = TICKER_TYPE_LOOP;
+   plain.spacer = NULL;
+   plain.selected = true;
+   plain.len = 10;
+   plain.str = "Fullscreen thumbnails";
+   plain.s = text;
+   plain.s_len = sizeof(text);
+   gfx_animation_ticker(&plain);
+   CHECK(strncmp(text, "Fullscreen", 10) == 0,
+         "new More focus starts the character ticker inside its label");
+   smooth.idx = ozone_more_ticker_index(ozone, p_anim, true);
+   smooth.font = NULL;
+   smooth.font_scale = 1.0f;
+   smooth.glyph_width = 8;
+   smooth.type_enum = TICKER_TYPE_LOOP;
+   smooth.spacer = NULL;
+   smooth.selected = true;
+   smooth.field_width = 80;
+   smooth.src_str = plain.str;
+   smooth.dst_str = text;
+   smooth.dst_str_len = sizeof(text);
+   smooth.x_offset = &offset;
+   smooth.dst_str_width = NULL;
+   gfx_animation_ticker_smooth(&smooth);
+   CHECK(strncmp(text, "Fullscreen", 10) == 0 && !offset,
+         "new More focus starts the pixel ticker inside its label");
+   p_anim->ticker_idx++;
+   p_anim->ticker_pixel_idx += 8;
+   CHECK(!ozone_more_ticker_index(ozone, p_anim, false)
+         && !ozone_more_ticker_index(ozone, p_anim, true),
+         "new labels move before their beginning can be read");
+   p_anim->ticker_idx += 3;
+   p_anim->ticker_pixel_idx += 24;
+   CHECK(ozone_more_ticker_index(ozone, p_anim, false) == 2
+         && ozone_more_ticker_index(ozone, p_anim, true) == 16,
+         "unchanged focus restarts the label on every frame");
+   ozone->more_selection = 1;
+   CHECK(!ozone_more_ticker_index(ozone, p_anim, false)
+         && !ozone_more_ticker_index(ozone, p_anim, true),
+         "moving focus does not restart both ticker modes");
+   CHECK(p_anim->ticker_idx == 1004 && p_anim->ticker_pixel_idx == 10032,
+         "More focus resets tickers in the covered menu");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   ozone->last_scale_factor = 1;
+   ozone->more_open = false;
+   ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, false);
+   ozone->more_open = true;
+   CHECK(!ozone_more_ticker_index(ozone, p_anim, false)
+         && !ozone_more_ticker_index(ozone, p_anim, true),
+         "reopening More keeps a previous label's scroll position");
+   p_anim->ticker_idx = saved_idx;
+   p_anim->ticker_pixel_idx = saved_pixel_idx;
+}
+
+static void check_cover_ticker(void)
+{
+   gfx_animation_t *p_anim = anim_get_ptr();
+   uint64_t saved_idx = p_anim->ticker_idx;
+   uint64_t saved_pixel_idx = p_anim->ticker_pixel_idx;
+   ozone_cover_t *cover = (ozone_cover_t*)calloc(1, sizeof(*cover));
+   gfx_animation_ctx_ticker_t plain;
+   char text[64];
+   CHECK(cover != NULL, "cover ticker fixture allocation failed");
+   if (!cover)
+      return;
+   p_anim->ticker_idx = 1000;
+   p_anim->ticker_pixel_idx = 10000;
+   plain.idx = ozone_cover_ticker_index(cover, p_anim, 8, 80, true, false);
+   plain.type_enum = TICKER_TYPE_LOOP;
+   plain.spacer = NULL;
+   plain.selected = true;
+   plain.len = 10;
+   plain.str = "Chapter 02 - A Long Adventure Through the Distant Stars";
+   plain.s = text;
+   plain.s_len = sizeof(text);
+   gfx_animation_ticker(&plain);
+   CHECK(strncmp(text, "Chapter 02", 10) == 0,
+         "focused cover title does not start at its beginning");
+   CHECK(!ozone_cover_ticker_index(cover, p_anim, 8, 80, true, true),
+         "focused cover pixel ticker does not start at its beginning");
+   p_anim->ticker_idx++;
+   p_anim->ticker_pixel_idx += 8;
+   CHECK(!ozone_cover_ticker_index(cover, p_anim, 8, 80, true, false)
+         && !ozone_cover_ticker_index(cover, p_anim, 8, 80, true, true),
+         "cover title moves before its beginning can be read");
+   p_anim->ticker_idx += 3;
+   p_anim->ticker_pixel_idx += 24;
+   CHECK(ozone_cover_ticker_index(cover, p_anim, 8, 80, true, false) == 2
+         && ozone_cover_ticker_index(cover, p_anim, 8, 80, true, true) == 16,
+         "focused cover title does not continue scrolling");
+   ozone_cover_ticker_index(cover, p_anim, 8, 80, false, false);
+   CHECK(!ozone_cover_ticker_index(cover, p_anim, 8, 80, true, false)
+         && !ozone_cover_ticker_index(cover, p_anim, 8, 80, true, true),
+         "returning cover focus keeps a previous scroll position");
+   CHECK(p_anim->ticker_idx == 1004 && p_anim->ticker_pixel_idx == 10032,
+         "cover focus resets shared ticker counters");
+   CHECK(!ozone_cover_ticker_index(NULL, p_anim, 8, 80, true, true),
+         "missing cover state cannot display the title beginning");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   CHECK(!ozone_cover_ticker_index(cover, p_anim, 8, 100, true, false)
+         && !ozone_cover_ticker_index(cover, p_anim, 8, 100, true, true),
+         "resizing the title field keeps an old scroll position");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 32;
+   CHECK(!ozone_cover_ticker_index(cover, p_anim, 12, 100, true, false)
+         && !ozone_cover_ticker_index(cover, p_anim, 12, 100, true, true),
+         "changing title font size keeps an old scroll position");
+   p_anim->ticker_idx += 4;
+   p_anim->ticker_pixel_idx += 48;
+   CHECK(ozone_cover_ticker_index(cover, p_anim, 12, 100, true, false) == 2
+         && ozone_cover_ticker_index(cover, p_anim, 12, 100, true, true) == 24,
+         "a stable resized title does not resume scrolling");
+   p_anim->ticker_idx = saved_idx;
+   p_anim->ticker_pixel_idx = saved_pixel_idx;
+   free(cover);
+}
+
+static void check_more_hover(ozone_handle_t *ozone)
+{
+   int x, y;
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->last_scale_factor = 1;
+   ozone->last_dims = VIDEO_SCALE_PACK(640, 480);
+   ozone->dimensions.header_height = 80;
+   ozone->dimensions.footer_height = 80;
+   ozone->dimensions.entry_icon_padding = 15;
+   ozone->fonts.footer.line_height = 30;
+   ozone->fonts.entries_label.line_height = 30;
+   ozone->pointer_active_delta = 2;
+   ozone->more_count = 8;
+   ozone->more_open = true;
+   CHECK(ozone_more_geometry(ozone, ozone->last_dims), "hover panel does not fit");
+   x = ozone->more_x + 20;
+   y = ozone->more_y + ozone->more_header_height + ozone->more_row_height / 2;
+   ozone->pointer.type = MENU_POINTER_MOUSE;
+   ozone->pointer.pos = ozone->more_pointer_pos = VIDEO_POS_PACK(x, y);
+   ozone->more_selection = 1;
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 1, "resting mouse overrides keyboard selection");
+   ozone->pointer.pos = VIDEO_POS_PACK(x + 1, y);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 1, "mouse jitter changes panel selection");
+   ozone->pointer.pos = VIDEO_POS_PACK(x + 3, y);
+   ozone_more_pointer(ozone);
+   CHECK(!ozone->more_selection, "slow accumulated movement does not select hovered row");
+   ozone->pointer.pos = VIDEO_POS_PACK(x, y + ozone->more_row_height);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 1, "hover does not follow mouse to second row");
+   ozone->more_pointer_pos = VIDEO_POS_PACK(x + 3, y);
+   ozone_wheel_scroll(ozone, 1);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 2, "resting mouse reverses wheel navigation");
+   ozone->pointer.pos = VIDEO_POS_PACK(x, ozone->more_y + 1);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 2, "panel title changes selected action");
+   ozone->pointer.pos = VIDEO_POS_PACK(-10, y);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 2, "off-window mouse changes selected action");
+   ozone->pointer.type = MENU_POINTER_TOUCHSCREEN;
+   ozone->pointer.pos = VIDEO_POS_PACK(x, y);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 2, "released touch position acts as mouse hover");
+   ozone->pointer.type = MENU_POINTER_MOUSE;
+   ozone->pointer.flags = MENU_INP_PTR_FLG_RESET;
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == 2, "reset pointer changes selected action");
+   ozone->pointer.flags = 0;
+   ozone->more_selection = 7;
+   ozone_more_geometry(ozone, ozone->last_dims);
+   ozone->more_pointer_pos = VIDEO_POS_PACK(0, 0);
+   ozone_more_pointer(ozone);
+   CHECK(ozone->more_selection == ozone->more_first,
+         "hover ignores the scrolled viewport offset");
+   ozone->more_open = false;
+}
+
+static void check_primary_fit(ozone_handle_t *ozone)
+{
+   unsigned swap;
+   for (swap = 0; swap < 2; swap++)
+   {
+      float ok_x, back_x;
+      memset(ozone, 0, sizeof(*ozone));
+      ozone->last_scale_factor = 1;
+      ozone->footer_labels.ok.width = 1000;
+      ozone->footer_labels.confirm[OZONE_CONFIRM_OK].width = 1000;
+      ozone->footer_labels.back.width = 900;
+      ozone->footer_labels.more.width = 90;
+      ozone->footer_labels.search.width = 1000;
+      ozone->footer_labels.search.str = "Search";
+      ozone->footer_labels.search.show = true;
+      ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, swap != 0);
+      ok_x = ozone->footer_labels.ok.x;
+      back_x = ozone->footer_labels.back.x;
+      CHECK(ozone->footer_labels.more.show && ozone->more_count == 1,
+            "long primary labels make overflow actions unreachable");
+      CHECK(ozone->footer_labels.more.x >= 40,
+            "More extends past left margin with long primary labels");
+      CHECK(ozone->footer_labels.ok.width == 1000 && ozone->footer_labels.back.width == 900,
+            "fitting footer destroys cached primary label measurements");
+      CHECK(ok_x >= 40 && back_x >= 40
+            && ok_x + ozone->footer_labels.primary_width + 36.6f <= 600.1f
+            && back_x + ozone->footer_labels.primary_width + 36.6f <= 600.1f,
+            "constrained primary controls extend past footer margins");
+      CHECK(ozone->footer_labels.more.x + 126.6f <= (swap ? ok_x : back_x),
+            "More overlaps constrained primary control");
+      CHECK(ozone_footer_action(ozone,
+               (unsigned)(ok_x + ozone->footer_labels.primary_width + 35)) == MENU_ACTION_OK,
+            "constrained confirm text is not clickable");
+      CHECK(ozone_footer_action(ozone,
+               (unsigned)(back_x + ozone->footer_labels.primary_width + 35)) == MENU_ACTION_CANCEL,
+            "constrained Back text is not clickable");
+      CHECK(ozone_footer_action(ozone, (unsigned)((swap ? back_x : ok_x) - 1))
+            == MENU_ACTION_NOOP, "truncated text extends into gap beside next control");
+      ozone->footer_labels.search.show = true;
+      ozone_layout_footer(ozone, 4000, 40, 35, 1.6f, 51, swap != 0);
+      CHECK(ozone->footer_labels.primary_width >= 1000
+            && ozone->footer_labels.search.show && !ozone->footer_labels.more.show,
+            "growing window does not restore full labels and actions");
+      ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, swap != 0);
+      CHECK(ozone->footer_labels.ok.x == ok_x && ozone->footer_labels.back.x == back_x,
+            "resizing changes constrained control anchors");
+      ozone->footer_labels.search.show = false;
+      ozone_layout_footer(ozone, 640, 40, 35, 1.6f, 51, swap != 0);
+      CHECK(!ozone->footer_labels.more.show && !ozone->more_count,
+            "footer offers an empty overflow panel");
+      CHECK(ozone->footer_labels.ok.x >= 40 && ozone->footer_labels.back.x >= 40,
+            "primary-only footer is not constrained");
+   }
+}
+
+static void check_current_cover(void)
+{
+   struct playlist_entry entry;
+   memset(&entry, 0, sizeof(entry));
+   entry.path = "/roms/one/Game.rom";
+   entry.core_path = "/cores/demo_libretro.so";
+   CHECK(ozone_cover_is_current(&entry, entry.path, entry.core_path, NULL),
+         "loaded content and core do not mark the current cover");
+   CHECK(!ozone_cover_is_current(&entry, NULL, entry.core_path, NULL),
+         "closed content retains a current-cover marker");
+   CHECK(!ozone_cover_is_current(&entry, "", entry.core_path, NULL),
+         "empty active content marks a cover");
+   CHECK(!ozone_cover_is_current(&entry, "/roms/two/Game.rom", entry.core_path, NULL),
+         "same filename in another directory is marked current");
+   CHECK(!ozone_cover_is_current(&entry, entry.path, "/cores/other_libretro.so", NULL),
+         "different associated core is marked current");
+   CHECK(ozone_cover_is_current(&entry, entry.path, "/relocated/demo_libretro.so", NULL),
+         "relocated matching core basename loses the marker");
+   CHECK(!ozone_cover_is_current(&entry, entry.path, NULL, NULL),
+         "missing active core marks a cover");
+   entry.core_path = FILE_PATH_DETECT;
+   CHECK(ozone_cover_is_current(&entry, entry.path, "/cores/demo_libretro.so",
+            "/defaults/demo_libretro.so"), "playlist default core is ignored");
+   CHECK(!ozone_cover_is_current(&entry, entry.path, "/cores/demo_libretro.so",
+            FILE_PATH_DETECT), "unresolved core association marks a cover");
+   CHECK(!ozone_cover_is_current(NULL, entry.path, "/cores/demo_libretro.so", NULL),
+         "missing playlist entry marks a cover");
+}
+
+static void check_playlist_confirm(void)
+{
+   struct playlist_entry entry;
+   memset(&entry, 0, sizeof(entry));
+   entry.path = "/roms/one/Game.rom";
+   CHECK(ozone_playlist_confirm_action(&entry, entry.path, true) == OZONE_CONFIRM_RESUME,
+         "single-click current content does not say Resume");
+   CHECK(ozone_playlist_confirm_action(&entry, entry.path, false) == OZONE_CONFIRM_OPTIONS,
+         "hidden Quick Menu Resume is advertised as automatic resume");
+   CHECK(ozone_playlist_confirm_action(&entry, "/roms/two/Game.rom", true) == OZONE_CONFIRM_RUN,
+         "same filename at another path is presented as resume");
+   CHECK(ozone_playlist_confirm_action(&entry, "/roms/two/Game.rom", false) == OZONE_CONFIRM_RUN,
+         "hidden Resume changes confirmation for other content");
+   CHECK(ozone_playlist_confirm_action(&entry, NULL, true) == OZONE_CONFIRM_RUN,
+         "unloaded content is presented as resume");
+   CHECK(ozone_playlist_confirm_action(NULL, entry.path, true) == OZONE_CONFIRM_RUN,
+         "missing playlist entry is presented as resume");
+}
+
+static void check_sidebar_index(ozone_handle_t *ozone)
+{
+   size_t i;
+   char name[64];
+   memset(ozone, 0, sizeof(*ozone));
+   ozone->system_tab_end = 9;
+   for (i = 0; i < 300; i++)
+   {
+      snprintf(name, sizeof(name), "%c Collection %03u", i < 260 ? 'A' : 'B',
+            (unsigned)i);
+      if (!file_list_append(&ozone->horizontal_list, name, NULL, 0, 0, i))
+         break;
+   }
+   CHECK(ozone->horizontal_list.size == 300, "sidebar index fixture allocation failed");
+   if (ozone->horizontal_list.size == 300)
+   {
+      ozone_sidebar_entries_build_scroll_indices(ozone);
+      CHECK(ozone->sidebar_index_size == 3 && ozone->sidebar_index_list[1] == 270,
+            "large sidebar alphabet positions wrap before the B playlists");
+      CHECK(ozone->sidebar_index_list[ozone->sidebar_index_size - 1] == 309,
+            "sidebar alphabet endpoint does not identify the last category");
+      ozone->horizontal_list.size = 20;
+      ozone_sidebar_entries_build_scroll_indices(ozone);
+      CHECK(ozone->sidebar_index_list[ozone->sidebar_index_size - 1] == 29,
+            "single-letter sidebar group ends inside the playlist list");
+      ozone->horizontal_list.size = 300;
+   }
+   file_list_deinitialize(&ozone->horizontal_list);
+}
+
+int main(void)
+{
+   static const unsigned widths[] = {320, 640, 1280, 1920};
+   ozone_handle_t *ozone = (ozone_handle_t*)calloc(1, sizeof(*ozone));
+   size_t i;
+   if (!ozone)
+      return 1;
+   for (i = 0; i < ARRAY_SIZE(widths); i++)
+   {
+      check_footer(ozone, widths[i], 1.0f, false);
+      check_footer(ozone, widths[i], 1.0f, true);
+      check_footer(ozone, widths[i], 0.75f, false);
+      check_footer(ozone, widths[i], 0.75f, true);
+   }
+   check_columns(ozone);
+   check_motion(ozone);
+   check_confirmation(ozone);
+   check_playlist_confirm();
+   check_cover_sublabel();
+   check_current_cover();
+   check_cover_wrap(ozone);
+   check_metadata_clip(ozone);
+   check_more(ozone);
+   check_more_hover(ozone);
+   check_more_ticker(ozone);
+   check_sidebar_ticker(ozone);
+   check_header_ticker(ozone);
+   check_cover_ticker();
+   check_primary_fit(ozone);
+   check_sidebar_index(ozone);
+   free(ozone);
+   if (failures)
+      return 1;
+   puts("ozone_navigation: all lanes passed");
+   return 0;
+}
